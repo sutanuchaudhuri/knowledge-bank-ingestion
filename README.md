@@ -1550,7 +1550,7 @@ make sync-eleven-key       # copy ELEVEN_API_KEY into mathbank-web/.env and math
 make check-eleven          # authenticate (lists voices) — no paid synthesis
 make check-eleven TTS=1    # tiny paid text-to-speech check
 make sync-live-env         # write mathbank-live/.env (REST URL, admin key/login, session secret, Eleven key, LIVE_PORT)
-make sync-keys             # OpenAI + ElevenLabs + live + Neon private-storage configuration
+make sync-keys             # OpenAI + ElevenLabs + live configuration
 ```
 
 The Eleven key stays server-side: the browser only calls the same-origin
@@ -1579,23 +1579,18 @@ A2A server. See [agent topology and limits](mathbank-agent/README.md#artifact-sp
 Set these **server-only** settings in the root `.env`:
 
 ```dotenv
-AWS_ENDPOINT_URL_S3=https://<branch-storage-endpoint>
-AWS_REGION=<storage-region>
-AWS_ACCESS_KEY_ID=<storage-access-key>
-AWS_SECRET_ACCESS_KEY=<storage-secret>
-MATHBANK_OBJECT_BUCKET=mathbank-runtime
-NEON_AI_GATEWAY_BASE_URL=https://<gateway-endpoint>
-NEON_AI_GATEWAY_TOKEN=<gateway-token>
+AWS_REGION=us-east-2
+MATHBANK_OBJECT_BUCKET=mathbank-runtime-<env>-<account-id>
 MATHBANK_RUNTIME_AI_PROVIDER=openai
 ```
 
-The S3 endpoint is not a Neon Auth URL. The bucket must be private; media bytes
-are served through authenticated, owner-scoped REST/Next.js endpoints rather
-than public storage URLs. Agent tools use REST and do not receive S3 master keys.
+Storage is a private AWS S3 bucket (`make -C mathbank-db aws-provision` creates it). Credentials come
+from the standard AWS chain (the Lambda/Fargate role on AWS; `AWS_PROFILE` or SSO locally); no static
+storage key is needed. `AWS_ENDPOINT_URL_S3` is only for an S3-compatible emulator. Media bytes are
+served through authenticated, owner-scoped REST/Next.js endpoints rather than public storage URLs.
 
 ```sh
 make sync-openai-key        # existing root-file-only OpenAI credential setup
-make sync-neon-env          # private S3/Gateway settings; mode 0600; values hidden
 make migrate-multimodal-remote  # additive migrations 021 + 022 on configured remote Postgres
 make up                    # starts the existing separately deployable services
 ```
@@ -1606,14 +1601,12 @@ dependencies include `boto3`; audio/video normalization additionally requires
 targets after pulling these manifest changes.
 
 New agentic stages use the same OpenAI credential loader and
-`OPENAI_API_BASE` / `OPENAI_BASE_URL` settings as `mathbank-agent`, not a silent
-Gateway fallback. The model follows `MATHBANK_AGENT_MODEL` (default
+`OPENAI_API_BASE` / `OPENAI_BASE_URL` settings as `mathbank-agent`. The model follows `MATHBANK_AGENT_MODEL` (default
 `openai/gpt-4o-mini`); `MATHBANK_RUNTIME_AI_MODEL` can explicitly override it.
 Timestamped speech uses `whisper-1`; artifact embeddings explicitly use
 `text-embedding-3-small`, 1536 dimensions, unless a different verified embedding
-profile is configured. Switching `MATHBANK_RUNTIME_AI_PROVIDER=neon` is an
-explicit opt-in; Gateway artifact embeddings additionally require a verified
-model/dimension configuration.
+profile is configured. OpenAI is the only supported runtime provider; any other
+`MATHBANK_RUNTIME_AI_PROVIDER` value is rejected.
 
 Processing, analysis, and embedding are explicit actions, never triggered by
 opening a page. Authentication/model-list success does not establish paid

@@ -59,14 +59,8 @@ def _activity_uuid(ref: str) -> UUID:
         raise BindingError("activity_ref must be an activity.definition UUID") from None
 
 
-def bind_activity(conn, node: Node, problem_id: str | None) -> dict:
-    """Load and validate one bound activity; return its private scoring snapshot."""
-    activity_id = _activity_uuid(node.activity_ref or "")
-    row = conn.execute(text("""
-        SELECT activity_id::text,activity_type,prompt,options,correctness_policy,status,
-               source_problem_id::text
-        FROM activity.definition WHERE activity_id=:id
-    """), {"id": activity_id}).mappings().first()
+def activity_snapshot(row: dict, problem_id: str | None) -> dict:
+    """Validate one ``activity.definition`` row (or its mb-content equivalent) and return the private scoring snapshot."""
     if not row or row["status"] != "ACTIVE":
         raise BindingError("activity is missing or inactive")
     if row["source_problem_id"] and row["source_problem_id"] != problem_id:
@@ -84,6 +78,17 @@ def bind_activity(conn, node: Node, problem_id: str | None) -> dict:
     # The private snapshot hash is the pinned revision: activity.definition rows are mutable.
     snapshot["revision"] = content_digest(snapshot)
     return snapshot
+
+
+def bind_activity(conn, node: Node, problem_id: str | None) -> dict:
+    """Load and validate one bound activity; return its private scoring snapshot."""
+    activity_id = _activity_uuid(node.activity_ref or "")
+    row = conn.execute(text("""
+        SELECT activity_id::text,activity_type,prompt,options,correctness_policy,status,
+               source_problem_id::text
+        FROM activity.definition WHERE activity_id=:id
+    """), {"id": activity_id}).mappings().first()
+    return activity_snapshot(row, problem_id)
 
 
 def activity_findings(conn, program: Program, problem_id: str | None) -> list[str]:
@@ -262,9 +267,12 @@ def _load(conn, preview_id: UUID, actor: StaffActor, *, lock: bool = False) -> d
     return dict(row)
 
 
+def command_request_hash(action: str, body: PreviewCommand) -> str:
+    return content_digest({"action": action, "body": body.model_dump(mode="json", exclude={"idempotency_key"})})
+
+
 def _command(preview_id: UUID, action: str, body: PreviewCommand, actor: StaffActor, apply) -> dict:
-    request_hash = content_digest({"action": action,
-                                   "body": body.model_dump(mode="json", exclude={"idempotency_key"})})
+    request_hash = command_request_hash(action, body)
     try:
         with _engine().begin() as conn:
             state = _load(conn, preview_id, actor, lock=True)
@@ -320,14 +328,18 @@ def _move(state: dict, program: Program, outcome: str) -> dict:
             "reason": decision["reason"]}
 
 
-def transition(preview_id: UUID, body: Transition, actor: StaffActor) -> dict:
+def transition_apply(body: Transition):
     def apply(state, program):
         event = _move(state, program, body.outcome)
         event["reason"] = "Staff-simulated outcome, not a grade. " + event["reason"]
         event["decision_source"] = "STAFF_SIMULATION:" + event["decision_source"]
         state["feedback"] = None
         return event, None, None
-    return _command(preview_id, "TRANSITION", body, actor, apply)
+    return apply
+
+
+def transition(preview_id: UUID, body: Transition, actor: StaffActor) -> dict:
+    return _command(preview_id, "TRANSITION", body, actor, transition_apply(body))
 
 
 def _current_activity(state: dict) -> dict:
@@ -359,7 +371,7 @@ def _scorer_response(snapshot: dict, response) -> dict:
     return {"text": response.text}
 
 
-def respond(preview_id: UUID, body: Respond, actor: StaffActor) -> dict:
+def respond_apply(body: Respond):
     def apply(state, program):
         snapshot = _current_activity(state)
         if (body.current_node_key != state["current_node_key"] or body.activity_id != snapshot["activity_id"]
@@ -384,10 +396,14 @@ def respond(preview_id: UUID, body: Respond, actor: StaffActor) -> dict:
         event["assisted"] = assisted
         state["feedback"] = FEEDBACK[feedback]
         return event, body.response.model_dump(mode="json"), evidence
-    return _command(preview_id, "RESPOND", body, actor, apply)
+    return apply
 
 
-def assist(preview_id: UUID, body: PreviewCommand, actor: StaffActor) -> dict:
+def respond(preview_id: UUID, body: Respond, actor: StaffActor) -> dict:
+    return _command(preview_id, "RESPOND", body, actor, respond_apply(body))
+
+
+def assist_apply(body: PreviewCommand):
     def apply(state, program):
         hints = _current_activity(state)["policy"].get("hints", [])
         if state["hint_level"] >= len(hints):
@@ -397,10 +413,14 @@ def assist(preview_id: UUID, body: PreviewCommand, actor: StaffActor) -> dict:
         node = state["current_node_key"]
         return {"node_key": node, "decision_source": "ASSISTANCE", "assisted": True,
                 "reason": f"Hint H{state['hint_level']} disclosed; later success is recorded as assisted."}, None, None
-    return _command(preview_id, "ASSIST", body, actor, apply)
+    return apply
 
 
-def reveal(preview_id: UUID, body: PreviewCommand, actor: StaffActor) -> dict:
+def assist(preview_id: UUID, body: PreviewCommand, actor: StaffActor) -> dict:
+    return _command(preview_id, "ASSIST", body, actor, assist_apply(body))
+
+
+def reveal_apply(body: PreviewCommand):
     def apply(state, program):
         explanation = _current_activity(state)["policy"].get("explanation")
         if state["revealed"]:
@@ -411,4 +431,24 @@ def reveal(preview_id: UUID, body: PreviewCommand, actor: StaffActor) -> dict:
         state["feedback"] = "Assisted reveal: " + explanation
         return {"node_key": state["current_node_key"], "decision_source": "ASSISTED_REVEAL", "assisted": True,
                 "reason": "Explanation explicitly revealed; this is not independent success."}, None, None
-    return _command(preview_id, "REVEAL", body, actor, apply)
+    return apply
+
+
+def reveal(preview_id: UUID, body: PreviewCommand, actor: StaffActor) -> dict:
+    return _command(preview_id, "REVEAL", body, actor, reveal_apply(body))
+
+
+def close_apply(body: PreviewCommand):
+    def apply(state, program):
+        state["status"] = "COMPLETE"
+        state["feedback"] = None
+        return {"node_key": state["current_node_key"], "decision_source": "STAFF_CLOSE",
+                "reason": "Preview closed by staff."}, None, None
+    return apply
+
+
+def reachable_nodes(program: Program) -> set[str]:
+    reachable = {program.entry}
+    for _ in program.nodes:
+        reachable |= {edge.to_key for edge in program.edges if edge.from_key in reachable}
+    return reachable

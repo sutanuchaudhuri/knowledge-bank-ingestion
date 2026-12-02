@@ -14,6 +14,7 @@ from test_artifact_runtime import offline_embedding_profile as shared_embedding_
 
 from mathbank_rest import object_store, security
 from mathbank_rest.routers import artifacts
+from mathbank_rest.stores.artifacts import postgres as artifacts_postgres
 
 object_root = shared_object_root
 offline_embedding_profile = shared_embedding_profile
@@ -33,7 +34,7 @@ def api(monkeypatch):
     app = FastAPI()
     app.include_router(artifacts.router)
     conn = Connection()
-    monkeypatch.setattr(artifacts, "engine", Engine(conn))
+    monkeypatch.setattr(artifacts_postgres, "engine", Engine(conn))
     monkeypatch.setattr(security.settings, "admin_api_key", "artifact-test-admin")
     monkeypatch.setattr(
         security,
@@ -298,5 +299,5 @@ def test_storage_configuration_errors_are_explicit_and_sanitized(api, monkeypatc
     assert response.status_code == 503
     detail = response.json()["detail"]
     assert detail["code"] == "OBJECT_STORE_UNAVAILABLE"
-    assert "AWS_ENDPOINT_URL_S3" in detail["message"]
+    assert "AWS_REGION" in detail["message"]
     assert "MATHBANK_OBJECT_BUCKET" in detail["message"]

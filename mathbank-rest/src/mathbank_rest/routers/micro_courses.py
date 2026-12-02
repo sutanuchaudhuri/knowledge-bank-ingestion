@@ -4,18 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from mathbank_rest import micro_course_assist as assist
 from mathbank_rest import micro_course_service as courses
-from mathbank_rest import object_store
+from mathbank_rest import object_store, stores
 from mathbank_rest.db.postgres import engine
-from mathbank_rest.security import get_current_student_id, require_admin_api_key
+from mathbank_rest.security import Actor, admin_actor, get_current_student_id, require_admin_api_key
 
 logger = logging.getLogger(__name__)
 _ASSET_TYPES = {
@@ -174,8 +174,10 @@ class ItemHelpRequest(BaseModel):
     student_message: str | None = Field(default=None, max_length=1000)
 
 
-def _call(operation, *args, **kwargs):
+def _call(operation, *args, _conn: bool = True, **kwargs):
     try:
+        if not _conn:
+            return operation(None, *args, **kwargs)
         with engine.begin() as conn:
             return operation(conn, *args, **kwargs)
     except courses.MicroCourseConflict as exc:
@@ -193,6 +195,26 @@ def _call(operation, *args, **kwargs):
     except SQLAlchemyError as exc:
         logger.exception("Micro-course database operation failed")
         raise HTTPException(status_code=503, detail="Micro-course data is unavailable.") from exc
+
+
+def _content_call(method: str, *args, **kwargs):
+    """Run a published-content read through the content store (flag ``CONTENT_STORE``). The DynamoDB backend needs no SQL
+    connection, so none is opened for it."""
+    store = stores.get_store("content")
+    return _call(getattr(store, method), *args, _conn=getattr(store, "backend", "postgres") != "dynamodb", **kwargs)
+
+
+def _learner_call(method: str, *args, **kwargs):
+    """Run a learner-runtime operation through the learner store (flag ``LEARNER_STORE``). Postgres gets a connection; the
+    DynamoDB backend needs no SQL connection, so none is opened for it."""
+    store = stores.get_store("learner")
+    return _call(getattr(store, method), *args, _conn=getattr(store, "backend", "postgres") != "dynamodb", **kwargs)
+
+
+learner_call = _learner_call            # the two /v1/learner micro-course endpoints (routers/learner.py) share it
+
+
+IdempotencyKey = Header(default=None, alias="Idempotency-Key", max_length=200)
 
 
 @admin_router.get("/targets")
@@ -262,7 +284,51 @@ def reactivate_admin_course(canonical_code: str, body: ActorRequest) -> dict:
 
 @admin_router.get("/{canonical_code}/activity")
 def get_admin_course_activity(canonical_code: str) -> dict:
-    return _call(courses.get_course_activity, canonical_code)
+    return _learner_call("list_course_activity", canonical_code)
+
+
+class ResetEnrollment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_state_version: int = Field(ge=1, description="the enrollment's current state_version (409 when it moved)")
+    to_state_id: UUID | None = Field(default=None, description="a state of the pinned release; default: its entry state")
+
+
+_ManageUsers = Annotated[Actor, Depends(admin_actor("manage_users"))]
+
+
+@admin_router.get("/enrollments/{enrollment_id}")
+def get_admin_enrollment(enrollment_id: UUID, actor: _ManageUsers) -> dict:
+    """Admin drill-down of one enrollment (TUT-E03): the learner's runtime view plus the owner, resolved without a learner token."""
+    info = stores.get_store("learner").get_enrollment_reset_info(str(enrollment_id))
+    if info is None:
+        raise HTTPException(status_code=404, detail="micro-course enrollment not found")
+    runtime = _learner_call("get_enrollment_runtime", str(enrollment_id), info["student_id"])
+    return {**runtime, "student_id": info["student_id"]}
+
+
+@admin_router.post("/enrollments/{enrollment_id}/reset")
+def reset_admin_enrollment(enrollment_id: UUID, body: ResetEnrollment, actor: _ManageUsers) -> dict:
+    """Move a stuck learner back to the release's entry state or a chosen state (TUT-E02/TUT-F01). 409 when the enrollment is not in
+    progress or ``expected_state_version`` is stale; the state must belong to the pinned release; the RESET event carries the actor."""
+    store = stores.get_store("learner")
+    info = store.get_enrollment_reset_info(str(enrollment_id), with_entry=body.to_state_id is None)
+    if info is None:
+        raise HTTPException(status_code=404, detail="micro-course enrollment not found")
+    if info["status"] != "IN_PROGRESS":
+        raise HTTPException(status_code=409, detail="micro-course enrollment is not in progress")
+    if int(info["state_version"]) != body.expected_state_version:
+        raise HTTPException(status_code=409, detail=f"state_version is {info['state_version']}, not {body.expected_state_version}")
+    target = str(body.to_state_id) if body.to_state_id else info.get("entry_state_id")
+    if target is None:
+        raise HTTPException(status_code=409, detail="the release has no entry state")
+    result = _learner_call("reset_enrollment", str(enrollment_id), target, actor.id)
+    try:
+        store.record_admin_audit(actor.id, "ENROLLMENT_RESET", "MICRO_COURSE_ENROLLMENT", str(enrollment_id),
+                                 {"state_id": info["current_state_id"], "state_version": info["state_version"]},
+                                 {"state_id": target})
+    except Exception:
+        logger.exception("audit record for the reset of enrollment %s could not be written", enrollment_id)
+    return result
 
 
 @admin_router.get("/{canonical_code}/preview")
@@ -455,17 +521,17 @@ def list_student_courses(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> list[dict]:
-    return _call(courses.list_published_courses, limit, offset)
+    return _content_call("list_published_micro_courses", limit, offset)
 
 
 @student_router.get("/{canonical_code}")
 def get_student_course(canonical_code: str) -> dict:
-    return _call(courses.get_published_course, canonical_code)
+    return _content_call("get_micro_course_reader", canonical_code)
 
 
 @student_router.get("/{canonical_code}/assets/{asset_id}/content")
 def get_student_asset(canonical_code: str, asset_id: UUID) -> Response:
-    asset = _call(courses.get_published_asset, canonical_code, str(asset_id))
+    asset = _content_call("get_course_asset", canonical_code, str(asset_id))
     try:
         data = object_store.read_bytes(asset["object_key"])
     except (object_store.ObjectStoreError, OSError, ValueError) as exc:
@@ -495,18 +561,20 @@ def get_student_asset(canonical_code: str, asset_id: UUID) -> Response:
 
 @student_router.post("/{canonical_code}/enroll", status_code=201)
 def enroll_in_course(
-    canonical_code: str, student_id: UUID = Depends(get_current_student_id)
+    canonical_code: str,
+    student_id: UUID = Depends(get_current_student_id),
+    idempotency_key: str | None = IdempotencyKey,
 ) -> dict:
     """Create (or resume) the logged-in student's in-progress enrollment and return
     the pinned release's current state, exactly as the shared service layer defines it."""
-    return _call(courses.start_enrollment, canonical_code, str(student_id))
+    return _learner_call("start_enrollment", canonical_code, str(student_id), idempotency_key=idempotency_key)
 
 
 @student_router.get("/enrollments/{enrollment_id}")
 def get_enrollment(
     enrollment_id: UUID, student_id: UUID = Depends(get_current_student_id)
 ) -> dict:
-    return _call(courses.get_enrollment_runtime, str(enrollment_id), str(student_id))
+    return _learner_call("get_enrollment_runtime", str(enrollment_id), str(student_id))
 
 
 @student_router.post("/enrollments/{enrollment_id}/advance")
@@ -514,11 +582,23 @@ def advance_enrollment(
     enrollment_id: UUID,
     body: AdvanceEnrollment,
     student_id: UUID = Depends(get_current_student_id),
+    idempotency_key: str | None = IdempotencyKey,
 ) -> dict:
-    return _call(
-        courses.advance_enrollment,
+    return _learner_call(
+        "advance_enrollment",
         str(enrollment_id), str(student_id), body.expected_state_version, body.action,
+        idempotency_key=idempotency_key,
     )
+
+
+@student_router.post("/enrollments/{enrollment_id}/abandon")
+def abandon_enrollment(
+    enrollment_id: UUID,
+    student_id: UUID = Depends(get_current_student_id),
+    idempotency_key: str | None = IdempotencyKey,
+) -> dict:
+    """Leave an in-progress enrollment for good (LRN-E12); enrolling again starts a fresh one."""
+    return _learner_call("abandon_enrollment", str(enrollment_id), str(student_id), idempotency_key=idempotency_key)
 
 
 @student_router.post("/enrollments/{enrollment_id}/responses")
@@ -526,11 +606,12 @@ def submit_response(
     enrollment_id: UUID,
     body: SubmitLearningItemResponse,
     student_id: UUID = Depends(get_current_student_id),
+    idempotency_key: str | None = IdempotencyKey,
 ) -> dict:
-    return _call(
-        courses.submit_learning_item_response,
+    return _learner_call(
+        "submit_learning_item_response",
         str(enrollment_id), str(student_id), body.learning_item_id, body.choice_index,
-        gave_up=body.gave_up,
+        gave_up=body.gave_up, idempotency_key=idempotency_key,
     )
 
 
@@ -539,11 +620,13 @@ def submit_activity_response_endpoint(
     enrollment_id: UUID,
     body: SubmitActivityResponse,
     student_id: UUID = Depends(get_current_student_id),
+    idempotency_key: str | None = IdempotencyKey,
 ) -> dict:
-    return _call(
-        courses.submit_activity_response,
+    return _learner_call(
+        "submit_activity_response",
         str(enrollment_id), str(student_id), str(body.activity_id),
         choice_index=body.choice_index, value=body.value, gave_up=body.gave_up,
+        idempotency_key=idempotency_key,
     )
 
 
@@ -552,16 +635,16 @@ def record_interaction_event_endpoint(
     enrollment_id: UUID,
     body: RecordInteractionEvent,
     student_id: UUID = Depends(get_current_student_id),
+    idempotency_key: str | None = IdempotencyKey,
 ) -> dict:
-    event_id = _call(
-        courses.record_interaction_event,
+    return _learner_call(
+        "record_interaction_event",
         str(enrollment_id), str(student_id), str(body.interaction_instance_id),
         event_type=body.event_type, semantic_action=body.semantic_action,
         control_key=body.control_key, object_id=body.object_id,
         before_state=body.before_state, action_payload=body.action_payload,
-        after_state=body.after_state,
+        after_state=body.after_state, idempotency_key=idempotency_key,
     )
-    return {"interaction_event_id": event_id}
 
 
 @student_router.post("/enrollments/{enrollment_id}/item-help")
@@ -569,11 +652,12 @@ def get_item_help(
     enrollment_id: UUID,
     body: ItemHelpRequest,
     student_id: UUID = Depends(get_current_student_id),
+    idempotency_key: str | None = IdempotencyKey,
 ) -> dict:
     """Scoped "Help me?" / "Give up" assist for the single current item of the
-    student's active state (requirements/47 §3, MCN2-6/MCN2-7)."""
-    return _call(
-        assist.get_item_assist,
+    student's active state (requirements/47 §3, MCN2-6/MCN2-7). The key applies to a give-up only."""
+    return _learner_call(
+        "assist_item",
         str(enrollment_id), str(student_id), body.item_kind, body.item_id,
-        body.intent, body.student_message,
+        body.intent, body.student_message, idempotency_key=idempotency_key,
     )

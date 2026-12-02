@@ -667,8 +667,6 @@ def _complete(conn, s: dict) -> dict:
 
 def handoff_packet(conn: Connection, s: dict, scope: str, scope_id: str) -> dict:
     sid = s["session_id"]
-    topics = s.get("topics") or []
-    idx = int(s["current_topic_index"])
     who = "" if scope == "SESSION" else " AND actor_id = :who"
     params = {"s": sid, "who": scope_id}
     recent = [dict(r) for r in conn.execute(text(
@@ -676,13 +674,20 @@ def handoff_packet(conn: Connection, s: dict, scope: str, scope_id: str) -> dict
         "WHERE live_session_id = CAST(:s AS uuid) AND event_type IN ('student.question', 'student.hint_requested', "
         "'student.confused', 'tutor.message', 'activity.response.accepted')" + who +
         " ORDER BY sequence DESC LIMIT 12"), params).mappings()]
-    hints = sum(1 for r in recent if r["event_type"] == "student.hint_requested")
-    confused = [r["actor_id"] for r in recent if r["event_type"] == "student.confused"]
-    tried = [r["payload"].get("text", "")[:160] for r in recent if r["event_type"] == "tutor.message"][:3]
     agg = None
     activity = (s.get("stage") or {}).get("activity")
     if activity:
         agg = aggregate(conn, activity["activity_instance_id"])
+    return build_handoff_packet(s, scope, scope_id, recent, agg)
+
+
+def build_handoff_packet(s: dict, scope: str, scope_id: str, recent: list[dict], agg: dict | None) -> dict:
+    """The takeover handoff, from the newest-first ``recent`` events and the current activity's aggregate (store-neutral)."""
+    topics = s.get("topics") or []
+    idx = int(s["current_topic_index"])
+    hints = sum(1 for r in recent if r["event_type"] == "student.hint_requested")
+    confused = [r["actor_id"] for r in recent if r["event_type"] == "student.confused"]
+    tried = [r["payload"].get("text", "")[:160] for r in recent if r["event_type"] == "tutor.message"][:3]
     likely_gap = None
     if agg and agg.get("correct_rate") is not None and agg["correct_rate"] < 0.5:
         likely_gap = f"Most of the class missed “{agg['prompt'][:80]}”"
@@ -1113,11 +1118,16 @@ def tutor_context(conn: Connection, sid: str, participant_id: str | None = None)
         "'activity.opened', 'activity.revealed') AND (audience = 'SESSION' OR audience_id = :p) "
         "ORDER BY sequence DESC LIMIT 10"), {"s": sid, "p": participant_id}).mappings()]
     s = get_session(conn, sid)
+    return build_tutor_context(snap, recent, _ai_in_control(conn, s, participant_id))
+
+
+def build_tutor_context(snap: dict, recent: list[dict], ai_in_control: bool) -> dict:
+    """The tutor agent's view from a student snapshot and the newest-first recent events (store-neutral)."""
     return {"session": {k: snap[k] for k in ("session_id", "title", "status", "state_version", "current_topic_index",
                                              "topic", "activity", "time")},
             "widgets_on_stage": [{"widget_instance_id": w["widget_instance_id"], "widget_type": w["spec"]["widget_type"],
                                   "title": w["spec"].get("title")} for w in snap["widgets"]],
-            "ai_in_control": _ai_in_control(conn, s, participant_id),
+            "ai_in_control": ai_in_control,
             "agent_locked": snap["agent_locked"], "control_mode": snap["control_mode"],
             "recent": _jsonable(list(reversed(recent))),
             "allowed_actions": sorted(AUTO_APPLY | {"TUTOR_MESSAGE"}),

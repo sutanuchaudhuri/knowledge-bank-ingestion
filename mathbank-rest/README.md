@@ -25,7 +25,7 @@ make test         # pytest; ROUTE_DB_TESTS=1 pytest -q for the live-database tes
 ```
 
 Configuration is a single `.env` in this folder (`POSTGRES_HOST`/`NEO4J_URI`/`OPENAI_API_KEY`/
-`ADMIN_API_KEY`/...). From the repo root, `make sync-openai-key`/`make sync-neon-env` populate it;
+`ADMIN_API_KEY`/...). From the repo root, `make sync-openai-key` populates it;
 see the root [README.md](../README.md) and [documentation/DATABASES.md](../documentation/DATABASES.md).
 
 ## Socratic Studio staff authentication

@@ -47,6 +47,44 @@ migrate-geometry-scenes:        ## Explicitly apply additive geometry storage mi
 test-geometry:                  ## Geometry REST/unit tests (PG integration opt-in via GEOMETRY_TEST_POSTGRES_DSN)
 	$(PYTEST) tests/test_geometry_storage.py tests/test_geometry_api.py tests/test_geometry_postgres.py
 
+# ── DynamoDB / S3 / S3 Vectors data plane (requirement 71) ─────────────────────────────────────────────
+
+.PHONY: test-ddb test-ddb-integration findings-check findings-gate
+test-ddb:                       ## Store-layer tests on moto (no AWS, no database): toolkit, flags, profiles, parity harness
+	$(PYTEST) -q tests/stores tests/parity tests/test_profiles.py tests/test_findings_check.py tests/test_ddb_models.py
+
+test-ddb-integration:           ## Same toolkit against the REAL `test` environment (needs: make -C ../mathbank-db aws-provision AWS_ENV=test)
+	MB_DDB_ENV=test DDB_ENV=test AWS_PROFILE=$${AWS_PROFILE:-aws-sutanu-admin} DDB_REGION=us-east-2 $(PYTEST) -q -m ddb_integration tests/stores
+
+.PHONY: ddb-models ddb-models-validate
+ddb-models:                     ## Regenerate src/mathbank_rest/models/{ddb,docs} from the live data (needs AWS creds; DDB_ENV=dev, ~10 min scan)
+	DDB_ENV=$${DDB_ENV:-dev} $(BIN)/python scripts/ddb_models/infer.py --out .ddb_profile/dev.json
+	DDB_ENV=$${DDB_ENV:-dev} $(BIN)/python scripts/ddb_models/keys.py --out .ddb_profile/dev_keys.json
+	$(BIN)/python scripts/ddb_models/generate.py
+
+ddb-models-validate:            ## Validate every DynamoDB item and S3 JSON document against its pydantic model (read-only; ARGS="--contexts learner")
+	DDB_ENV=$${DDB_ENV:-dev} $(BIN)/python -m mathbank_rest.models.validate $(ARGS)
+
+.PHONY: vector-gate
+vector-gate:                    ## WP2 recall/eligibility gate through the vector adapter (read-only; DDB_ENV=dev; ARGS="--families step --sample 100")
+	DDB_ENV=$${DDB_ENV:-dev} $(BIN)/python scripts/vector_gate.py $(ARGS)
+
+.PHONY: aws-check run-runtime run-admin
+aws-check:                      ## Verify AWS credentials + the DynamoDB/S3/S3 Vectors env a local run needs (DDB_ENV=dev|test; CTX="learner exam", default all; WRITE=1 adds a write round-trip)
+	$(BIN)/python -m mathbank_rest.stores.doctor $(if $(CTX),--contexts $(CTX),--all) $(if $(WRITE),--write-check) --vectors
+
+run-runtime:                    ## Run the runtime profile (no Postgres engine) on :$(PORT); set <CTX>_STORE=dynamodb DDB_ENV=dev to use AWS
+	$(UVICORN) mathbank_rest.app_runtime:app --app-dir src --reload --port $(PORT)
+
+run-admin:                      ## Run the admin profile on :$(PORT)
+	$(UVICORN) mathbank_rest.app_admin:app --app-dir src --reload --port $(PORT)
+
+findings-check:                 ## Report the schema-doc findings ledger and validate its rows (use WP=WP5 to require one WP closed)
+	$(BIN)/python scripts/findings_check.py $(if $(WP),--wp $(WP))
+
+findings-gate:                  ## Merge gate for main: every finding must be DONE or DECLINED
+	$(BIN)/python scripts/findings_check.py --strict
+
 # ── Quality ────────────────────────────────────────────────────────────────
 
 .PHONY: lint

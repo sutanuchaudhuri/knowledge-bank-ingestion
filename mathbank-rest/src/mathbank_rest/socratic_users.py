@@ -8,20 +8,18 @@ Cognito's own sign-in history needs the Plus tier (threat protection), so the St
 from __future__ import annotations
 
 import ipaddress
-import json
 import logging
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import Request
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
 
 from mathbank_rest import socratic_auth as auth
+from mathbank_rest import stores
 from mathbank_rest.config import settings
-from mathbank_rest.db.postgres import engine
+from mathbank_rest.stores.audit import AuditEntry
 
 logger = logging.getLogger(__name__)
 ENTITY = "STAFF_USER"
@@ -255,45 +253,38 @@ def record(request: Request | None, action: AccessAction, subject: str, *,
         return
     evidence = {**(detail or {}), "ip_prefix": _ip_prefix(request),
                 "user_agent": ((request.headers.get("user-agent") or "")[:160] if request else None)}
+    entry = AuditEntry("ADMIN" if actor else "SYSTEM", actor.actor_id if actor else None, action, ENTITY, subject[:128],
+                       after_state=evidence, actor_auth="cognito" if settings.socratic_auth_mode == "cognito" else "system")
     try:
-        with engine.begin() as conn:
-            conn.execute(text("SET LOCAL statement_timeout = '3s'"))
-            conn.execute(text("""
-                INSERT INTO audit.action_log(actor_type, actor_id, action, entity_type, entity_id, after_state)
-                VALUES (:actor_type, :actor_id, :action, :entity, :subject, CAST(:evidence AS jsonb))
-            """), {"actor_type": "ADMIN" if actor else "SYSTEM", "actor_id": actor.actor_id if actor else None,
-                   "action": action, "entity": ENTITY, "subject": subject[:128],
-                   "evidence": json.dumps(evidence, sort_keys=True)})
-    except SQLAlchemyError:
+        stores.get_store("audit").record_audit(entry)
+    except Exception:  # noqa: BLE001 - best effort by design: a failed audit write must never block a sign-in
         logger.warning("Studio access audit write failed action=%s", action)
+
+
+_HISTORY_PAGES = 5
 
 
 def access_history(username: str, limit: int = 25) -> tuple[AccessSummary, list[AccessEvent]]:
     if not settings.socratic_access_audit:
         return AccessSummary(audit_enabled=False), []
     try:
-        with engine.begin() as conn:
-            conn.execute(text("SET LOCAL statement_timeout = '5s'"))
-            stats = conn.execute(text("""
-                SELECT max(created_at) FILTER (WHERE action = 'STUDIO_SIGN_IN_SUCCEEDED') AS last_sign_in_at,
-                       count(*) FILTER (WHERE action = 'STUDIO_SIGN_IN_SUCCEEDED') AS sign_ins,
-                       count(*) FILTER (WHERE action = 'STUDIO_SIGN_IN_FAILED') AS failed,
-                       count(*) FILTER (WHERE action = 'STUDIO_ROLE_SWITCHED') AS switches,
-                       count(*) FILTER (WHERE action LIKE 'ADMIN\\_%') AS admin_actions
-                  FROM audit.action_log
-                 WHERE entity_type = :entity AND entity_id = :subject AND created_at > now() - interval '30 days'
-            """), {"entity": ENTITY, "subject": username}).mappings().one()
-            rows = conn.execute(text("""
-                SELECT action, actor_type, actor_id, created_at, after_state
-                  FROM audit.action_log
-                 WHERE entity_type = :entity AND entity_id = :subject
-                 ORDER BY created_at DESC LIMIT :limit
-            """), {"entity": ENTITY, "subject": username, "limit": limit}).mappings().all()
-    except SQLAlchemyError:
+        audit = stores.get_store("audit")
+        since = datetime.now(UTC) - timedelta(days=30)
+        window, token = [], None
+        for _ in range(_HISTORY_PAGES):
+            page = audit.list_audit(entity_type=ENTITY, entity_id=username, since=since, limit=200, next_token=token)
+            window += page["items"]
+            token = page["next_token"]
+            if not token:
+                break
+        recent = audit.list_audit(entity_type=ENTITY, entity_id=username, limit=limit)["items"]
+    except Exception:  # noqa: BLE001 - the history is a convenience; the user detail must still render
         logger.warning("Studio access history unavailable")
         return AccessSummary(audit_enabled=True), []
-    summary = AccessSummary(last_sign_in_at=stats["last_sign_in_at"], sign_ins_30d=stats["sign_ins"],
-                            failed_sign_ins_30d=stats["failed"], role_switches_30d=stats["switches"],
-                            admin_actions_30d=stats["admin_actions"], audit_enabled=True)
-    return summary, [AccessEvent(action=row["action"], actor_type=row["actor_type"], actor_id=row["actor_id"],
-                                 occurred_at=row["created_at"], detail=row["after_state"] or {}) for row in rows]
+    signed_in = [r["created_at"] for r in window if r["action"] == "STUDIO_SIGN_IN_SUCCEEDED"]
+    summary = AccessSummary(last_sign_in_at=max(signed_in) if signed_in else None, sign_ins_30d=len(signed_in),
+                            failed_sign_ins_30d=sum(r["action"] == "STUDIO_SIGN_IN_FAILED" for r in window),
+                            role_switches_30d=sum(r["action"] == "STUDIO_ROLE_SWITCHED" for r in window),
+                            admin_actions_30d=sum(r["action"].startswith("ADMIN_") for r in window), audit_enabled=True)
+    return summary, [AccessEvent(action=r["action"], actor_type=r["actor_type"], actor_id=r["actor_id"], occurred_at=r["created_at"],
+                                 detail=r["after_state"] or {}) for r in recent]

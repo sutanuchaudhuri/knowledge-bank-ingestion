@@ -540,25 +540,6 @@ def test_provider_failure_is_explicit_and_never_lexical(object_root, monkeypatch
     assert exc.value.status_code == 503 and exc.value.code == "EMBEDDING_UNAVAILABLE"
 
 
-def test_explicit_embedding_routes_through_branch_ai_gateway(monkeypatch):
-    from mathbank_rest import runtime_ai
-
-    calls = []
-    vector = [1.0] + [0.0] * 1535
-    monkeypatch.setattr(ar, "embedding_profile", lambda: {
-        "provider": "gateway", "model": "gte-large-en", "dimensions": 1536,
-    })
-
-    def create(**kwargs):
-        calls.append(kwargs)
-        return SimpleNamespace(data=[SimpleNamespace(embedding=vector)])
-
-    monkeypatch.setattr(runtime_ai, "gateway_client", lambda: SimpleNamespace(
-        embeddings=SimpleNamespace(create=create)), raising=False)
-    assert ar._openai_embedding("artifact semantic source") == vector
-    assert calls == [{"model": "gte-large-en", "input": ["artifact semantic source"]}]
-
-
 def test_direct_embeddings_use_shared_agent_openai_endpoint_client(monkeypatch):
     from mathbank_rest import runtime_ai
 
@@ -571,28 +552,24 @@ def test_direct_embeddings_use_shared_agent_openai_endpoint_client(monkeypatch):
 
     monkeypatch.setattr(runtime_ai, "speech_client", lambda: SimpleNamespace(
         embeddings=SimpleNamespace(create=create)))
-    monkeypatch.setattr(runtime_ai, "gateway_client",
-                        lambda: pytest.fail("direct provider must never call gateway"), raising=False)
     assert ar._openai_embedding("direct agent endpoint") == vector
     assert calls == [{"model": "text-embedding-3-small", "input": ["direct agent endpoint"],
                       "dimensions": 1536}]
 
 
-def test_gateway_dimension_must_be_verified_before_calls(monkeypatch):
+def test_gateway_provider_is_no_longer_accepted(monkeypatch):
     monkeypatch.setattr(ar, "dotenv_values", lambda *args, **kwargs: {})
     monkeypatch.setenv("ARTIFACT_EMBEDDING_PROVIDER", "gateway")
     monkeypatch.setenv("ARTIFACT_EMBEDDING_MODEL", "gte-large-en")
-    monkeypatch.delenv("ARTIFACT_EMBEDDING_DIMENSIONS", raising=False)
+    monkeypatch.setenv("ARTIFACT_EMBEDDING_DIMENSIONS", "1024")
     with pytest.raises(ar.ArtifactError) as exc:
         PROFILE_READER()
     assert exc.value.code == "EMBEDDING_CONFIGURATION_UNAVAILABLE"
-    monkeypatch.setenv("ARTIFACT_EMBEDDING_DIMENSIONS", "1024")
-    assert PROFILE_READER() == {"provider": "gateway", "model": "gte-large-en", "dimensions": 1024}
 
 
-def test_gateway_dimensions_couple_sql_index_query_and_output_validation(object_root, monkeypatch):
+def test_dimensions_couple_sql_index_query_and_output_validation(object_root, monkeypatch):
     monkeypatch.setattr(ar, "embedding_profile", lambda: {
-        "provider": "gateway", "model": "gte-large-en", "dimensions": 1024,
+        "provider": "direct_openai", "model": "gte-large-en", "dimensions": 1024,
     })
     monkeypatch.setattr(ar, "EMBEDDER", lambda source: [1.0] + [0.0] * 1023)
     conn = Connection()

@@ -17,8 +17,8 @@ import fitz
 from pydantic import BaseModel, ConfigDict
 
 from mathbank_rest import runtime_ai
-from mathbank_rest.attempt_media import MediaError
 from mathbank_rest.attempt_media_models import Assessment, Transcript
+from mathbank_rest.stores.media.errors import MediaError
 
 MAX_BYTES = 20 * 1024 * 1024
 MAX_DURATION_MS = 120_000

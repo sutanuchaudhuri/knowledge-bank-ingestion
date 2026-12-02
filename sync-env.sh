@@ -28,8 +28,6 @@
 #                                  MATHBANK_ADMIN_API_KEY, ADMIN_LOGIN_USERNAME,
 #                                  ADMIN_LOGIN_PASSWORD, ADMIN_SESSION_SECRET,
 #                                  ELEVEN_API_KEY (+ optional LIVE_PORT)
-#   - mathbank-scripts/sync-neon-env.mjs    Neon production S3 + AI Gateway server keys;
-#                                  agents receive gateway keys, not S3 master keys.
 # A missing ELEVEN_API_KEY or live key makes this script exit non-zero; the
 # same syncs run in `make up` / `make up-app` (target sync-keys), so set them
 # in the root .env first. Rewriting mathbank-web/.env drops the synced keys,
@@ -194,9 +192,6 @@ if ! node mathbank-scripts/sync-eleven-key.mjs; then
   exit 1
 fi
 if ! node mathbank-scripts/sync-live-env.mjs; then
-  exit 1
-fi
-if ! node mathbank-scripts/sync-neon-env.mjs; then
   exit 1
 fi
 echo "Done. Every service .env is now in sync with the root .env."

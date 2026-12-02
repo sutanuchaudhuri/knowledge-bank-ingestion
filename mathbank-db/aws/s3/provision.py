@@ -6,6 +6,8 @@ Buckets:
   mathbank-data-<env>-<account>     private: media/payload offload, vector archives, migration manifests,
                                      DynamoDB exports. Versioned, SSE-S3, TLS-only, public access blocked.
   mathbank-content-<env>-<account>  private: immutable hash-addressed release snapshots (read model).
+  mathbank-runtime-<env>-<account>  private: learner media and artifact objects served by mathbank-rest
+                                     (MATHBANK_OBJECT_BUCKET). Replaces the former Neon S3 bucket.
   mathbank-vectors-<env>            S3 Vectors bucket; one index per entry in aws/s3/vector_indexes.py.
 """
 from __future__ import annotations
@@ -92,7 +94,7 @@ def main() -> None:
     a = ap.parse_args()
     setup_logging()
     env = Env(a.env)
-    for kind in ("data", "content"):
+    for kind in ("data", "content", "runtime"):
         ensure_bucket(env, kind, a.dry_run)
     if not a.skip_vectors:
         ensure_vectors(env, a.dry_run)

@@ -1,6 +1,7 @@
 """Offline evidence, ownership, approval and stage-version regressions."""
 
 from datetime import UTC
+from typing import ClassVar
 from unittest.mock import MagicMock
 from uuid import uuid4
 
@@ -16,6 +17,7 @@ from mathbank_rest.attempt_media_models import Region, Step, Transcript
 from mathbank_rest.main import app
 from mathbank_rest.routers import attempt_media as routes
 from mathbank_rest.routers.fluid import staff_or_student
+from mathbank_rest.stores import override_store
 
 
 def region(**extra):
@@ -214,28 +216,23 @@ def test_private_routes_require_authentication_and_instructor_override_is_staff_
         app.dependency_overrides.clear()
 
 
-def test_stale_processing_result_is_not_disguised_as_provider_failure(monkeypatch):
-    monkeypatch.setattr(
-        routes,
-        "run",
-        lambda fn, *a, **kw: (
-            {
-                "assets": [
-                    {
-                        "role": "ORIGINAL",
-                        "purged_at": None,
-                        "asset_type": "IMAGE",
-                        "media_asset_id": uuid4(),
-                    }
-                ]
-            }
-            if fn is routes._begin
-            else (_ for _ in ()).throw(HTTPException(409, detail="stale"))
-        ),
-    )
-    with pytest.raises(HTTPException) as exc:
+def test_stale_processing_result_is_not_disguised_as_provider_failure():
+    class StaleStore:
+        failures: ClassVar[list] = []
+
+        def begin_processing(self, *args, **kwargs):
+            return {"assets": [{"role": "ORIGINAL", "purged_at": None, "asset_type": "IMAGE", "media_asset_id": uuid4()}]}
+
+        def get_asset(self, *args, **kwargs):
+            raise HTTPException(409, detail="stale")
+
+        def record_failure(self, *args, **kwargs):
+            self.failures.append(args)
+
+    with override_store("media", StaleStore()), pytest.raises(HTTPException) as exc:
         routes.process(uuid4(), routes.Versioned(expected_version=1), {"role": "STUDENT"})
     assert exc.value.status_code == 409
+    assert StaleStore.failures == []
 
 
 def test_pending_work_does_not_reduce_mastery():

@@ -2,7 +2,17 @@
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, Response, Security
+from fastapi import (
+    APIRouter,
+    Depends,
+    Header,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+    Response,
+    Security,
+)
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from fastapi.security import APIKeyCookie
@@ -10,9 +20,8 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from mathbank_rest import socratic_auth as auth
 from mathbank_rest import socratic_contracts as contracts
-from mathbank_rest import socratic_preview as preview
-from mathbank_rest import socratic_service as service
 from mathbank_rest import socratic_users as users
+from mathbank_rest import stores
 from mathbank_rest.config import settings
 
 
@@ -182,6 +191,7 @@ def change_password(request: Request, response: Response, body: PasswordChangeRe
 
 
 Username = Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[^/\\\s]+$")]
+AuditEntity = Literal["STAFF_USER", "SOCRATIC_WORKFLOW", "SOCRATIC_STRATEGY"]
 
 
 def user_admin(staff: auth.StaffSession) -> auth.StaffActor:
@@ -238,11 +248,43 @@ def set_enabled(request: Request, staff: Staff, username: Username, body: Enable
     return users.set_enabled(user_admin(staff), username, body.enabled, request)
 
 
+def store():
+    return stores.get_store("socratic")
+
+
 @router.get("/strategies", response_model=dict[str, list[contracts.Strategy]])
 def strategies(staff: Staff):
     """List immutable DRAFT candidate strategies, not approved teaching policies."""
     auth.require_capability(staff, "author")
-    return {"strategies": service.strategies()}
+    return {"strategies": store().list_strategies()}
+
+
+@router.get("/strategies/{code}/reviews", response_model=contracts.StrategyReviewPage)
+def strategy_reviews(code: Annotated[str, Path(min_length=1, max_length=100)], staff: Staff,
+                     limit: int = Query(default=50, ge=1, le=100),
+                     next_token: Annotated[str | None, Query(max_length=4096)] = None):
+    """Review decisions of one strategy, newest first, with the latest decision."""
+    auth.require_capability(staff, "author")
+    return store().list_strategy_reviews(code, limit, next_token)
+
+
+@router.post("/strategies/{code}/reviews", response_model=contracts.StrategyReviewOut, status_code=201,
+             openapi_extra=mutation_headers)
+def review_strategy(code: Annotated[str, Path(min_length=1, max_length=100)], body: contracts.ReviewStrategy, staff: Staff,
+                    key: IdempotencyKey):
+    """Record a review decision on a DRAFT strategy (math or pedagogy reviewer); the strategy itself stays immutable."""
+    actor = auth.require_any(staff, "review_mathematics", "review_pedagogy")
+    return store().record_strategy_review(code, body, actor, key)
+
+
+@router.get("/audit", response_model=contracts.AuditPage)
+def audit_trail(staff: Staff, entity_type: Annotated[AuditEntity, Query()], entity_id: Annotated[str, Query(min_length=1, max_length=128)],
+                limit: int = Query(default=50, ge=1, le=200), next_token: Annotated[str | None, Query(max_length=4096)] = None):
+    """Audit records of one Studio entity (staff user, draft or strategy); needs the user-admin capability."""
+    user_admin(staff)
+    page = stores.get_store("audit").list_audit(entity_type=entity_type, entity_id=entity_id, limit=limit, next_token=next_token)
+    fields = contracts.AuditRecord.model_fields
+    return {"records": [{k: r[k] for k in fields} for r in page["items"]], "next_token": page["next_token"]}
 
 
 @router.get("/resources", response_model=contracts.ResourcePage)
@@ -251,80 +293,120 @@ def resources(staff: Staff, q: str = Query(default="", max_length=200),
               offset: int = Query(default=0, ge=0, le=100000)):
     """Read source statements and solution/route references only; never solution bodies."""
     auth.require_capability(staff, "author")
-    return service.resources(q, limit, offset)
+    return store().list_resources(q, limit, offset)
 
 
 @router.get("/workflows", response_model=contracts.WorkflowPage)
 def workflows(staff: Staff, limit: int = Query(default=25, ge=1, le=100),
-              offset: int = Query(default=0, ge=0, le=100000)):
-    """Page only the signed-in author's own prototype drafts."""
-    return service.list_workflows(auth.require_any(staff, "author", "preview"), limit, offset)
+              offset: int = Query(default=0, ge=0, le=100000), archived: bool = False,
+              next_token: Annotated[str | None, Query(max_length=4096)] = None):
+    """Page only the signed-in author's own prototype drafts (`archived=true`: the archived ones)."""
+    return store().list_workflows(auth.require_any(staff, "author", "preview"), limit, offset, archived=archived,
+                                  next_token=next_token)
 
 
 @router.post("/workflows", response_model=contracts.Workflow, status_code=201,
              openapi_extra=mutation_headers)
 def create_workflow(body: contracts.CreateWorkflow, staff: Staff, key: IdempotencyKey):
-    """Create an owned draft and atomically append revision, audit, outbox and replay receipt."""
-    return service.create_workflow(body, auth.require_capability(staff, "author"), key)
+    """Create an owned draft and atomically append revision, audit and replay receipt."""
+    return store().create_workflow(body, auth.require_capability(staff, "author"), key)
 
 
 @router.get("/workflows/{workflow_id}", response_model=contracts.Workflow)
 def workflow(workflow_id: UUID, staff: Staff):
     """Return the current owned immutable draft revision; nonowner is indistinguishable from missing."""
-    return service.get_workflow(workflow_id, auth.require_any(staff, "author", "preview"))
+    return store().get_workflow(workflow_id, auth.require_any(staff, "author", "preview"))
+
+
+@router.get("/workflows/{workflow_id}/revisions", response_model=contracts.RevisionPage)
+def workflow_revisions(workflow_id: UUID, staff: Staff, limit: int = Query(default=50, ge=1, le=100),
+                       next_token: Annotated[str | None, Query(max_length=4096)] = None):
+    """Revision history of an owned draft, newest first, without the programs."""
+    return store().list_workflow_revisions(workflow_id, auth.require_capability(staff, "author"), limit, next_token)
 
 
 @router.get("/workflows/{workflow_id}/revisions/{revision}", response_model=contracts.Workflow)
 def workflow_revision(workflow_id: UUID, revision: Annotated[int, Path(ge=1)], staff: Staff):
     """Read an immutable historical revision of an owned draft."""
-    return service.get_workflow(workflow_id, auth.require_capability(staff, "author"), revision)
+    return store().get_workflow(workflow_id, auth.require_capability(staff, "author"), revision)
 
 
 @router.put("/workflows/{workflow_id}", response_model=contracts.Workflow, openapi_extra=mutation_headers)
 def update_workflow(workflow_id: UUID, body: contracts.UpdateWorkflow, staff: Staff, key: IdempotencyKey):
     """Save with expected-hash fencing and exact source checks; no publishing or AWS side effects."""
-    return service.update_workflow(workflow_id, body, auth.require_capability(staff, "author"), key)
+    return store().update_workflow(workflow_id, body, auth.require_capability(staff, "author"), key)
+
+
+@router.patch("/workflows/{workflow_id}", response_model=contracts.Workflow, openapi_extra=mutation_headers)
+def rename_workflow(workflow_id: UUID, body: contracts.RenameWorkflow, staff: Staff, key: IdempotencyKey):
+    """Rename an owned draft; the title is part of the content hash, so this saves a new revision."""
+    return store().rename_workflow(workflow_id, body, auth.require_capability(staff, "author"), key)
+
+
+@router.post("/workflows/{workflow_id}/archive", response_model=contracts.Workflow, openapi_extra=mutation_headers)
+def archive_workflow(workflow_id: UUID, body: contracts.ArchiveWorkflow, staff: Staff, key: IdempotencyKey):
+    """Archive an owned draft (hidden from the default list, still readable); archiving twice is a no-op."""
+    return store().archive_workflow(workflow_id, body, auth.require_capability(staff, "author"), key)
+
+
+@router.post("/workflows/{workflow_id}/reactivate", response_model=contracts.Workflow, openapi_extra=mutation_headers)
+def reactivate_workflow(workflow_id: UUID, body: contracts.ArchiveWorkflow, staff: Staff, key: IdempotencyKey):
+    """Return an archived draft to the active list."""
+    return store().reactivate_workflow(workflow_id, body, auth.require_capability(staff, "author"), key)
 
 
 @router.post("/workflows/{workflow_id}/validate", response_model=contracts.Validation,
              openapi_extra=mutation_headers)
 def validate_workflow(workflow_id: UUID, body: contracts.ValidateWorkflow, staff: Staff):
     """Check draft structure/dependency freshness only, never mathematical/release approval."""
-    return service.validate_workflow(workflow_id, body.expected_hash, auth.require_capability(staff, "author"))
+    return store().validate_workflow(workflow_id, body.expected_hash, auth.require_capability(staff, "author"))
 
 
 @router.post("/workflows/{workflow_id}/simulate", response_model=contracts.Preview, status_code=201,
              openapi_extra=mutation_headers)
 def simulate(workflow_id: UUID, body: contracts.Simulate, staff: Staff):
     """Start a synthetic preview pinned to the exact saved hash and a private activity snapshot."""
-    return preview.start_preview(workflow_id, body, auth.require_any(staff, "author", "preview"))
+    return store().start_preview(workflow_id, body, auth.require_any(staff, "author", "preview"))
+
+
+@router.get("/workflows/{workflow_id}/previews", response_model=contracts.PreviewPage)
+def workflow_previews(workflow_id: UUID, staff: Staff, limit: int = Query(default=50, ge=1, le=100),
+                      next_token: Annotated[str | None, Query(max_length=4096)] = None):
+    """The signed-in author's previews of one draft, newest first (never their private snapshots)."""
+    return store().list_workflow_previews(workflow_id, auth.require_any(staff, "author", "preview"), limit, next_token)
 
 
 @router.get("/previews/{preview_id}", response_model=contracts.Preview)
 def get_preview(preview_id: UUID, staff: Staff):
     """Current safe screen and decision history; never answer keys, hidden hints or future nodes."""
-    return preview.get_preview(preview_id, auth.require_any(staff, "author", "preview"))
+    return store().get_preview(preview_id, auth.require_any(staff, "author", "preview"))
 
 
 @router.post("/previews/{preview_id}/respond", response_model=contracts.Preview, openapi_extra=mutation_headers)
 def respond_preview(preview_id: UUID, body: contracts.Respond, staff: Staff):
     """Score the current activity with the shared deterministic evaluator and route; no learner writes."""
-    return preview.respond(preview_id, body, auth.require_any(staff, "author", "preview"))
+    return store().respond_preview(preview_id, body, auth.require_any(staff, "author", "preview"))
 
 
 @router.post("/previews/{preview_id}/assist", response_model=contracts.Preview, openapi_extra=mutation_headers)
 def assist_preview(preview_id: UUID, body: contracts.PreviewCommand, staff: Staff):
     """Disclose the next approved hint for the current activity; recorded as assisted."""
-    return preview.assist(preview_id, body, auth.require_any(staff, "author", "preview"))
+    return store().assist_preview(preview_id, body, auth.require_any(staff, "author", "preview"))
 
 
 @router.post("/previews/{preview_id}/reveal", response_model=contracts.Preview, openapi_extra=mutation_headers)
 def reveal_preview(preview_id: UUID, body: contracts.PreviewCommand, staff: Staff):
     """Explicitly reveal the current explanation; later correct answers are not independent success."""
-    return preview.reveal(preview_id, body, auth.require_any(staff, "author", "preview"))
+    return store().reveal_preview(preview_id, body, auth.require_any(staff, "author", "preview"))
 
 
 @router.post("/previews/{preview_id}/transition", response_model=contracts.Preview, openapi_extra=mutation_headers)
 def transition_preview(preview_id: UUID, body: contracts.Transition, staff: Staff):
     """Staff routing test with a simulated outcome; explicitly not a grade."""
-    return preview.transition(preview_id, body, auth.require_any(staff, "author", "preview"))
+    return store().transition_preview(preview_id, body, auth.require_any(staff, "author", "preview"))
+
+
+@router.post("/previews/{preview_id}/close", response_model=contracts.Preview, openapi_extra=mutation_headers)
+def close_preview(preview_id: UUID, body: contracts.PreviewCommand, staff: Staff):
+    """End a preview explicitly; it stays readable until it expires."""
+    return store().close_preview(preview_id, body, auth.require_any(staff, "author", "preview"))

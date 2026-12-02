@@ -271,7 +271,7 @@ flowchart TB
     subgraph Managed["Managed data services (public TLS, no NAT)"]
         D1[(Neon Postgres + pgvector: migrations through 054 applied)]
         D2[(Neo4j AuraDB)]
-        D3[(Neon S3-compatible object storage)]
+        D3[(AWS S3 runtime bucket)]
         D4{{OpenAI API}}
     end
 

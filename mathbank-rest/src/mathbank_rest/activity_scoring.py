@@ -167,3 +167,61 @@ def evaluate(activity_type: str, options: list, policy: dict, response: dict) ->
         "entailment_correct": (mine[2] == key[2]) if ar["assertion_true"] and ar["reason_true"] else None,
     }
     return Evaluation("CORRECT" if correct else "INCORRECT", evidence)
+
+
+# ---------------------------------------------------------------- live classroom vocabulary (ACT-F03)
+
+LIVE_NUMERIC_TOLERANCE = 1e-6  # the live runtime's tolerance since fluid 14; kept unchanged
+
+
+def option_key(option) -> str:
+    """The identifier a live response uses for one option: ``key``/``id``/``label`` of a dict option, else the string."""
+    return str(option.get("key") or option.get("id") or option.get("label")) if isinstance(option, dict) else str(option)
+
+
+def canonical_live_policy(options: list, policy: dict | None) -> dict:
+    """One shape for both ``correctness_policy`` vocabularies a live activity can carry.
+
+    The live runtime stores ``correct_option`` (an option key) / ``numeric_answer``; the micro-course bank stores
+    ``correct_index`` / ``correct_indices`` / ``correct_value``. Returns ``{"kind": "single"|"multi"|"numeric"|None,
+    "answer": <option key | list of keys | float>, "tolerance": float}``; ``kind`` is None when the policy grades nothing."""
+    policy = policy or {}
+    keys = [option_key(o) for o in options or []]
+
+    def by_index(i) -> str | None:
+        return keys[i] if isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(keys) else None
+
+    if policy.get("correct_option") is not None:
+        return {"kind": "single", "answer": str(policy["correct_option"]), "tolerance": 0.0}
+    if policy.get("correct_options"):
+        return {"kind": "multi", "answer": sorted(str(k) for k in policy["correct_options"]), "tolerance": 0.0}
+    if by_index(policy.get("correct_index")) is not None:
+        return {"kind": "single", "answer": by_index(policy["correct_index"]), "tolerance": 0.0}
+    indices = policy.get("correct_indices")
+    if isinstance(indices, list) and indices and all(by_index(i) is not None for i in indices):
+        return {"kind": "multi", "answer": sorted(by_index(i) for i in indices), "tolerance": 0.0}
+    numeric = policy.get("numeric_answer", policy.get("correct_value"))
+    if isinstance(numeric, (int, float)) and not isinstance(numeric, bool) and math.isfinite(numeric):
+        return {"kind": "numeric", "answer": float(numeric), "tolerance": float(policy.get("tolerance", LIVE_NUMERIC_TOLERANCE))}
+    return {"kind": None, "answer": None, "tolerance": 0.0}
+
+
+def grade_live_response(options: list, policy: dict | None, payload: dict) -> bool | None:
+    """Server-side grade of a live response (``option`` key or list of keys, ``text`` for numeric). None = not auto-graded."""
+    canonical = canonical_live_policy(options, policy)
+    kind, option, text = canonical["kind"], payload.get("option"), payload.get("text")
+    if kind in ("single", "multi") and option is not None:
+        chosen = sorted(str(o) for o in option) if isinstance(option, list) else [str(option)]
+        return chosen == (canonical["answer"] if kind == "multi" else [canonical["answer"]])
+    if kind == "numeric" and text not in (None, ""):
+        try:
+            return abs(float(text) - canonical["answer"]) <= canonical["tolerance"]
+        except (TypeError, ValueError):
+            return False
+    return None
+
+
+def live_correct_option(options: list, policy: dict | None) -> str | None:
+    """The single correct option key (what a revealed poll shows); None for multi/numeric/ungraded policies."""
+    canonical = canonical_live_policy(options, policy)
+    return canonical["answer"] if canonical["kind"] == "single" else None

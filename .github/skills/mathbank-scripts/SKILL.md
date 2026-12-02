@@ -26,7 +26,7 @@ Full detail: [mathbank-scripts/README.md](../../../mathbank-scripts/README.md).
 
 ## Before changing anything
 
-1. `node --test *.test.mjs` (15 tests covering sync-openai-key, sync-live-env, sync-neon-env,
+1. `node --test *.test.mjs` (15 tests covering sync-openai-key, sync-live-env,
    start-service) must stay green.
 2. After any change here, spot-check `make up`/`make status`/`make down` from the repo root, not
    just this folder's own tests — the real integration point is the root Makefile and every

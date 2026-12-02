@@ -1,4 +1,9 @@
-"""Postgres session storage, separate from the corpus schemas."""
+"""Agent session storage: PostgreSQL ``agent_sessions`` (ADK ``DatabaseSessionService``, the default) or DynamoDB.
+
+``AGENT_SESSIONS_STORE=postgres|dynamodb`` (shell, agent .env or root .env, like the Postgres settings) selects the backend per
+process; the default keeps today's behaviour. ``dynamodb`` serves sessions from ``mb-agent-sessions`` through
+``dynamodb_session_service.DynamoDBSessionService`` and needs no PostgreSQL settings at all.
+"""
 from __future__ import annotations
 
 import os
@@ -14,13 +19,25 @@ ROOT = Path(__file__).resolve().parent
 SESSION_SCHEMA = "agent_sessions"
 
 
-def session_database_url() -> URL:
-    settings = {
+def _settings() -> dict:
+    return {
         **dotenv_values(ROOT.parent / "mathbank-rest" / ".env"),
         **dotenv_values(ROOT.parent / ".env"),
         **dotenv_values(ROOT / ".env"),
         **os.environ,
     }
+
+
+def agent_sessions_store() -> str:
+    """``postgres`` (default) or ``dynamodb``."""
+    value = (_settings().get("AGENT_SESSIONS_STORE") or "postgres").strip().lower()
+    if value not in ("postgres", "dynamodb"):
+        raise RuntimeError(f"AGENT_SESSIONS_STORE must be postgres or dynamodb, not {value!r}.")
+    return value
+
+
+def session_database_url() -> URL:
+    settings = _settings()
     required = ("POSTGRES_HOST", "POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD")
     if any(not settings.get(key) for key in required):
         raise RuntimeError(
@@ -55,3 +72,9 @@ def create_session_service(url: URL) -> DatabaseSessionService:
         connection.exec_driver_sql(f"SET LOCAL search_path TO {SESSION_SCHEMA}")
 
     return DatabaseSessionService(db_engine=engine)
+
+
+def create_dynamodb_session_service():
+    from dynamodb_session_service import DynamoDBSessionService
+
+    return DynamoDBSessionService()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -15,9 +15,10 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from mathbank_rest.db import pedagogy_admin as db
 from mathbank_rest.db import topic_pedagogy
-from mathbank_rest.security import require_admin_api_key
+from mathbank_rest.security import Actor, require_admin_api_key
 
 logger = logging.getLogger(__name__)
+AdminActor = Annotated[Actor, Depends(require_admin_api_key)]
 Kind = Literal[
     "skill",
     "skill_concept",
@@ -59,14 +60,21 @@ class FeedbackDecision(BaseModel):
 
 
 @router.get("/feedback")
-def feedback_queue(limit: int = Query(25, ge=1, le=100), offset: int = Query(0, ge=0)) -> dict:
-    return call(topic_pedagogy.feedback_queue, limit, offset)
+def feedback_queue(
+    limit: int = Query(25, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    status: Literal["PENDING", "RESOLVED", "DISMISSED"] | None = None,
+    student_id: UUID | None = None,
+    q: str | None = Query(None, min_length=1, max_length=200),
+) -> dict:
+    filters = {k: v for k, v in {"status": status, "student_id": student_id, "q": q}.items() if v is not None}
+    return call(lambda *args: topic_pedagogy.feedback_queue(*args, **filters), limit, offset)
 
 
 @router.post("/feedback-review")
-def feedback_review(body: FeedbackDecision) -> dict:
+def feedback_review(body: FeedbackDecision, actor: AdminActor) -> dict:
     result = call(topic_pedagogy.resolve_feedback, body.feedback_id, body.status, body.note,
-                  body.retrieval_verdict, body.error_kind)
+                  body.retrieval_verdict, body.error_kind, actor.id if actor else None)
     if result is None:
         raise HTTPException(409, "Feedback is missing or already reviewed.")
     return {
@@ -164,9 +172,10 @@ def queue(
 
 
 @router.post("/review")
-def review(body: ReviewRequest) -> dict:
+def review(body: ReviewRequest, actor: AdminActor) -> dict:
     return call(
-        db.decide, body.kind, body.key, body.expected_revision, body.review_status, body.note
+        db.decide, body.kind, body.key, body.expected_revision, body.review_status, body.note,
+        actor.id,
     )
 
 
@@ -176,29 +185,34 @@ def history(body: EntityRequest) -> dict:
 
 
 @router.post("/publish")
-def publish(body: PublishRequest) -> dict:
-    return call(db.publish, body.expected_fingerprint)
+def publish(body: PublishRequest, actor: AdminActor) -> dict:
+    return call(db.publish, body.expected_fingerprint, None, actor.id)
 
 
 @router.post("/bulk-review")
-def bulk_review(body: BulkReviewRequest) -> dict:
+def bulk_review(body: BulkReviewRequest, actor: AdminActor) -> dict:
     return call(
-        db.bulk_decide, [item.model_dump() for item in body.items], body.review_status, body.note
+        db.bulk_decide, [item.model_dump() for item in body.items], body.review_status, body.note,
+        actor.id,
     )
 
 
 @router.post("/approve-starter")
-def approve_starter(body: StarterReviewRequest) -> dict:
-    return call(db.approve_starter, body.expected_fingerprint, body.note)
+def approve_starter(
+    body: StarterReviewRequest, actor: AdminActor
+) -> dict:
+    return call(db.approve_starter, body.expected_fingerprint, body.note, actor.id)
 
 
 @router.post("/edit")
-def edit(body: EditRequest) -> dict:
-    return call(db.edit, body.kind, body.key, body.expected_revision, body.changes, body.note)
+def edit(body: EditRequest, actor: AdminActor) -> dict:
+    return call(
+        db.edit, body.kind, body.key, body.expected_revision, body.changes, body.note, actor.id
+    )
 
 
 @router.post("/reclassify")
-def reclassify(body: ReclassifyRequest) -> dict:
+def reclassify(body: ReclassifyRequest, actor: AdminActor) -> dict:
     from mathbank_rest.enrichment import EnrichmentUnavailable, enrich_problem
 
     try:
@@ -206,6 +220,7 @@ def reclassify(body: ReclassifyRequest) -> dict:
     except EnrichmentUnavailable as exc:
         logger.exception("Admin reclassification failed")
         raise HTTPException(502, str(exc)) from exc
+    call(db.record_reclassification, actor.id, body.problem_code, result)
     return {
         **result,
         "message": "Automatic teaching metadata regenerated; human edits and rejected records preserved. Publish to update graph.",

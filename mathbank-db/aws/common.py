@@ -1,7 +1,7 @@
 """Shared configuration and helpers for the AWS migration scripts.
 
-Source credentials come from the environment (NEON_PG_HOST/PORT/DATABASE/USER/PASSWORD), normally
-loaded from the git-ignored mathbank-graph/remote.env by the Makefile targets. Nothing here writes to
+Source credentials come from the environment (SOURCE_PG_HOST/PORT/DATABASE/USER/PASSWORD): the restored
+Neon archive (`make restore-archive`). The legacy NEON_PG_* names are still accepted as a fallback. Nothing here writes to
 PostgreSQL: every source session is forced read-only before the first query.
 """
 from __future__ import annotations
@@ -34,7 +34,7 @@ class Env:
         return f"mb-{ctx}-{self.name}"
 
     def bucket(self, kind: str) -> str:
-        """kind: data | content. Account id keeps global bucket names unique."""
+        """kind: data | content | runtime. Account id keeps global bucket names unique."""
         return f"mathbank-{kind}-{self.name}-{account_id()}"
 
     @property
@@ -78,14 +78,22 @@ def account_id() -> str:
 
 # ---------------------------------------------------------------- source (read-only)
 
+def _src(name: str) -> str | None:
+    """SOURCE_PG_* (the restored archive) wins; NEON_PG_* is a legacy fallback."""
+    return os.environ.get(f"SOURCE_PG_{name}") or os.environ.get(f"NEON_PG_{name}")
+
+
 def source_dsn() -> str:
-    missing = [k for k in ("NEON_PG_HOST", "NEON_PG_DATABASE", "NEON_PG_USER", "NEON_PG_PASSWORD") if not os.environ.get(k)]
+    missing = [k for k in ("HOST", "DATABASE", "USER") if not _src(k)]
     if missing:
-        raise SystemExit(f"missing {missing}: source mathbank-graph/remote.env (see aws/README.md)")
-    return (f"host={os.environ['NEON_PG_HOST']} port={os.environ.get('NEON_PG_PORT', '5432')} "
-            f"dbname={os.environ['NEON_PG_DATABASE']} user={os.environ['NEON_PG_USER']} "
-            f"password={os.environ['NEON_PG_PASSWORD']} sslmode={os.environ.get('NEON_PG_SSLMODE', 'require')} "
-            f"application_name=mathbank-aws-migration")
+        raise SystemExit(f"missing SOURCE_PG_{missing} (see aws/README.md, `make restore-archive`)")
+    password = _src("PASSWORD") or ""
+    parts = [f"host={_src('HOST')}", f"port={_src('PORT') or '5432'}", f"dbname={_src('DATABASE')}",
+             f"user={_src('USER')}", f"sslmode={_src('SSLMODE') or ('require' if os.environ.get('NEON_PG_HOST') and not os.environ.get('SOURCE_PG_HOST') else 'prefer')}",
+             "application_name=mathbank-aws-migration"]
+    if password:
+        parts.append(f"password={password}")
+    return " ".join(parts)
 
 
 @contextmanager

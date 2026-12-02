@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Google ADK agentic backend for the MathBank tutor — OpenAI models via LiteLLM, tools call mathbank-rest for hybrid RAG over Postgres"
 requires-python = ">=3.11"
 dependencies = [
-  "google-adk[db]>=2.11",
+  "google-adk[db]>=2.11,<2.12",  # DynamoDBSessionService uses two private ADK helpers: stay on the audited line
   "psycopg[binary]>=3.2",
   "litellm>=1.50",
   "httpx>=0.27",
@@ -15,4 +15,9 @@ dependencies = [
 dev = [
   "pytest>=8.2",
   "pytest-asyncio>=0.24",
+  "moto[dynamodb,s3]>=5.0",  # tests/test_dynamodb_session_service.py (skipped without moto and mathbank-rest)
+]
+# AGENT_SESSIONS_STORE=dynamodb: the store itself lives in mathbank-rest (`pip install -e ../mathbank-rest`).
+dynamodb = [
+  "boto3>=1.35",
 ]

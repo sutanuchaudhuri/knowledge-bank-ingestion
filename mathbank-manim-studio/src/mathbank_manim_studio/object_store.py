@@ -3,7 +3,7 @@ Filesystem storage (default) is unchanged for local dev. S3 storage
 (`MATHBANK_OBJECT_BACKEND=s3`, requirements/63) is an opt-in used only by the Lambda
 deployment, where the API handler and the scheduled worker handler are *separate*
 invocations/containers that cannot share a local `/tmp` — it reuses mathbank-rest's
-already-provisioned Neon S3-compatible bucket under a `manim-studio/` key prefix so the
+already-provisioned AWS S3 runtime bucket (credentials from the execution role) under a `manim-studio/` key prefix so the
 two services' key namespaces never collide. Deliberately not importing mathbank-rest's
 own `object_store.py` module directly: these are disposable drafts with a different
 schema (200MB video cap vs 25MB corpus-asset cap), and importing a sibling service's
@@ -53,24 +53,25 @@ def _s3_client():
         from botocore.config import Config
     except ImportError:
         raise ObjectStoreError("S3 storage requires the boto3 dependency") from None
-    required = {
-        "endpoint": settings.mathbank_s3_endpoint_url,
-        "region": settings.mathbank_s3_region,
-        "access key": settings.mathbank_s3_access_key_id,
-        "secret key": settings.mathbank_s3_secret_access_key,
-        "bucket": settings.mathbank_object_bucket,
-    }
-    missing = [name for name, value in required.items() if not value]
-    if missing:
-        raise ObjectStoreError("S3 storage configuration missing: " + ", ".join(missing))
+    if not settings.mathbank_object_bucket:
+        raise ObjectStoreError("S3 storage configuration missing: bucket")
+    if bool(settings.mathbank_s3_access_key_id) != bool(settings.mathbank_s3_secret_access_key):
+        raise ObjectStoreError("S3 storage configuration incomplete: set both access key and secret key or neither")
+    kwargs: dict = {}
+    if settings.mathbank_s3_region:
+        kwargs["region_name"] = settings.mathbank_s3_region
+    # Endpoint and static keys are optional: AWS S3 with the execution role is the default.
+    if settings.mathbank_s3_endpoint_url:
+        kwargs["endpoint_url"] = settings.mathbank_s3_endpoint_url
+    if settings.mathbank_s3_access_key_id:
+        kwargs["aws_access_key_id"] = settings.mathbank_s3_access_key_id
+        kwargs["aws_secret_access_key"] = settings.mathbank_s3_secret_access_key
+        kwargs["aws_session_token"] = settings.mathbank_s3_session_token or None
     try:
         return boto3.client(
-            "s3", endpoint_url=settings.mathbank_s3_endpoint_url,
-            aws_access_key_id=settings.mathbank_s3_access_key_id,
-            aws_secret_access_key=settings.mathbank_s3_secret_access_key,
-            aws_session_token=settings.mathbank_s3_session_token or None,
-            region_name=settings.mathbank_s3_region,
-            config=Config(signature_version="s3v4", s3={"addressing_style": "path"},
+            "s3", **kwargs,
+            config=Config(signature_version="s3v4",
+                          s3={"addressing_style": "path" if settings.mathbank_s3_endpoint_url else "virtual"},
                           connect_timeout=10, read_timeout=60, retries={"max_attempts": 2}),
         )
     except Exception:  # noqa: BLE001 -- SDK exception text may contain credentials

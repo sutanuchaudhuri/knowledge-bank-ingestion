@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 from mathbank_rest import socratic_auth as auth
+from mathbank_rest import stores
 from mathbank_rest import socratic_users as users
 from mathbank_rest.config import settings
 from mathbank_rest.routers.socratic import router
@@ -216,7 +217,43 @@ def test_ip_prefix_keeps_only_the_network():
 
 def test_audit_is_a_no_op_when_disabled(monkeypatch):
     monkeypatch.setattr(settings, "socratic_access_audit", False)
-    engine = Mock()
-    monkeypatch.setattr(users, "engine", engine)
-    users.record(None, "STUDIO_SIGN_OUT", "x")
-    engine.begin.assert_not_called()
+    store = Mock()
+    with stores.override_store("audit", store):
+        users.record(None, "STUDIO_SIGN_OUT", "x")
+        assert users.access_history("x")[0].audit_enabled is False
+    store.record_audit.assert_not_called()
+    store.list_audit.assert_not_called()
+
+
+def test_audit_is_written_and_read_through_the_audit_store(monkeypatch):
+    monkeypatch.setattr(settings, "socratic_access_audit", True)
+    written, rows = [], [
+        {"action": "STUDIO_SIGN_IN_SUCCEEDED", "actor_type": "ADMIN", "actor_id": "u1", "created_at": "2026-06-02T00:00:00+00:00",
+         "after_state": {"role": "admin"}},
+        {"action": "STUDIO_SIGN_IN_FAILED", "actor_type": "SYSTEM", "actor_id": "anonymous", "created_at": "2026-06-01T00:00:00+00:00",
+         "after_state": None},
+        {"action": "ADMIN_GROUP_ADDED", "actor_type": "ADMIN", "actor_id": "u1", "created_at": "2026-05-31T00:00:00+00:00",
+         "after_state": {}}]
+    store = Mock()
+    store.record_audit.side_effect = lambda entry: written.append(entry)
+    store.list_audit.return_value = {"items": rows, "next_token": None}
+    actor = users.auth.StaffActor(actor_id="u1", username="ada", capabilities=["manage_users"])
+    with stores.override_store("audit", store):
+        users.record(None, "STUDIO_SIGN_IN_SUCCEEDED", "ada", actor=actor, detail={"role": "admin"})
+        users.record(None, "STUDIO_SIGN_IN_FAILED", "ada")
+        summary, events = users.access_history("ada")
+    assert [(e.actor_type, e.actor_id, e.action, e.entity_type, e.entity_id) for e in written] == [
+        ("ADMIN", "u1", "STUDIO_SIGN_IN_SUCCEEDED", "STAFF_USER", "ada"), ("SYSTEM", None, "STUDIO_SIGN_IN_FAILED", "STAFF_USER", "ada")]
+    assert written[0].after_state["role"] == "admin"
+    assert (summary.sign_ins_30d, summary.failed_sign_ins_30d, summary.admin_actions_30d) == (1, 1, 1)
+    assert summary.last_sign_in_at.isoformat() == "2026-06-02T00:00:00+00:00" and len(events) == 3
+
+
+def test_an_audit_store_failure_never_blocks_a_sign_in(monkeypatch):
+    monkeypatch.setattr(settings, "socratic_access_audit", True)
+    store = Mock()
+    store.record_audit.side_effect = RuntimeError("table unavailable")
+    store.list_audit.side_effect = RuntimeError("table unavailable")
+    with stores.override_store("audit", store):
+        users.record(None, "STUDIO_SIGN_OUT", "ada")
+        assert users.access_history("ada") == (users.AccessSummary(audit_enabled=True), [])

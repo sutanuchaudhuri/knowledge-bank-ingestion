@@ -21,7 +21,9 @@ is a separate step in requirement 70 §7.
 | [dynamo/provision.py](dynamo/provision.py) | Creates/updates tables (on-demand, PITR, deletion protection, streams, TTL, GSIs). Never deletes. |
 | [dynamo/migrate.py](dynamo/migrate.py) | Streams each mapping's SQL, transforms, offloads oversized attributes to S3, batch-writes, writes a manifest |
 | [dynamo/verify.py](dynamo/verify.py) | Full consistent scan of every table; count plus order-independent sha256 per (table, item type) vs the manifest |
-| [s3/provision.py](s3/provision.py) | `mathbank-data-<env>-<account>` and `mathbank-content-<env>-<account>` buckets (private, versioned, SSE, TLS-only), the `mathbank-vectors-<env>` vector bucket and its indexes |
+| [s3/provision.py](s3/provision.py) | `mathbank-data-<env>-<account>`, `mathbank-content-<env>-<account>` and `mathbank-runtime-<env>-<account>` (learner media/artifact objects) buckets (private, versioned, SSE, TLS-only), the `mathbank-vectors-<env>` vector bucket and its indexes |
+| [s3/copy_runtime_objects.py](s3/copy_runtime_objects.py) | `make aws-runtime-objects`: one-off, idempotent copy of the former Neon S3 runtime bucket into the AWS runtime bucket (same keys, size/SHA-256 checked, source read-only) |
+| [sqs/provision.py](sqs/provision.py) | `make aws-sqs`: the Studio job queues `mb-studio-research-<env>`, `mb-studio-render-<env>` (and `mb-geometry-interpret-<env>`) with DLQs `mb-<kind>-dlq-<env>`; idempotent, converges attributes, never deletes |
 | [s3/vector_indexes.py](s3/vector_indexes.py) | Vector index catalog: SQL, metadata, filter keys per family |
 | [s3/vectors.py](s3/vectors.py) | `copy` (binary `real[]` fetch, PutVectors in batches of 500, plus a Parquet archive) and `verify` (archive SHA-256 check, counts vs the live source, bit-exact sample, tie-aware recall@8 vs exact cosine; `--baseline source` re-reads Neon instead) |
 | [runs/](runs/) | Checked-in manifests and verification reports of executed runs (counts and hashes only, no row data) |
@@ -29,7 +31,7 @@ is a separate step in requirement 70 §7.
 ## Prerequisites
 
 - AWS profile `aws-sutanu-admin` (account 848941468793, us-east-2), logged in.
-- `../mathbank-graph/remote.env` (git-ignored) with `NEON_PG_HOST/PORT/DATABASE/USER/PASSWORD`. It is the same file the Makefile `*-remote` targets use. Credentials are never written by these scripts.
+- The restored Neon archive: `make restore-archive` loads the final `pg_dump` into local PostgreSQL 18 (`mathbank_archive`); the tools read it through `SOURCE_PG_*` (defaults to localhost). Neon itself is no longer reachable.
 - `make aws-install`, which installs the `aws` extra: boto3 + botocore[crt], numpy, pyarrow.
 
 ## Run
@@ -80,3 +82,10 @@ Executed against `dev` on 2026-11-03. See [runs/](runs/README.md).
 - The source session runs `SET default_transaction_read_only = on` and checks it before the first query.
 - Provisioning never deletes tables, GSIs, buckets or indexes. Tables have deletion protection and PITR.
 - To start over in dev, delete the resources manually after disabling deletion protection. No script does this.
+
+## Pydantic models
+
+Every item type and S3 JSON document has a pydantic model in `mathbank-rest/src/mathbank_rest/models` (requirement 71 section 2.10).
+`MB_VALIDATE_MODELS=1` (abort) or `warn` makes `aws.dynamo.migrate` validate each item against its model before writing it;
+run it with `mathbank-rest/.venv/bin/python` and `PYTHONPATH=mathbank-db`. After a copy, `make -C mathbank-rest ddb-models-validate`
+checks everything in the tables.

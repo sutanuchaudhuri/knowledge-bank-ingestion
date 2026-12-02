@@ -92,5 +92,13 @@ def list_runs(
 
 
 @router.post("/debug/runs/{run_id}/review")
-def review_run(run_id: RunID, owner: Owner, body: Review, _: Staff, store: Store):
-    return _call(store.review_run, owner, run_id, body.model_dump())
+def review_run(run_id: RunID, owner: Owner, body: Review, actor: Staff, store: Store):
+    return _call(store.review_run, owner, run_id, body.model_dump(), actor.get("actor_id") or "admin")
+
+
+@router.get("")
+def list_scenes(
+    scene_owner: Annotated[str, Depends(geometry_owner)], store: Store, limit: Annotated[int, Query(ge=1, le=100)] = 50
+):
+    """GEO-E01: the caller's own scenes, newest first."""
+    return {"scenes": _call(store.list_scenes, scene_owner, limit)}

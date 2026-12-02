@@ -92,10 +92,7 @@ def test_s3_conditional_creation_refuses_collision(s3, monkeypatch):
     assert store.read_bytes(item["object_key"]) == b"original"
 
 
-@pytest.mark.parametrize("field", [
-    "AWS_ENDPOINT_URL_S3", "MATHBANK_OBJECT_BUCKET", "AWS_REGION",
-    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
-])
+@pytest.mark.parametrize("field", ["MATHBANK_OBJECT_BUCKET", "AWS_REGION"])
 def test_missing_s3_configuration_is_explicit_without_filesystem_fallback(s3, field, monkeypatch):
     fake, config = s3
     config[field] = ""
@@ -154,8 +151,8 @@ def test_only_root_env_storage_names_are_loaded_and_environment_overrides(monkey
     try:
         (root / ".env").write_text(
             "MATHBANK_OBJECT_BUCKET=file-bucket\nAWS_ACCESS_KEY_ID=fake-file-access\n"
-            "NEON_AI_GATEWAY_TOKEN=not-storage\nNEON_AUTH_URL=https://auth.example.test\n"
-            "AWS_SECRET_ACCESS_KEY='${NEON_AI_GATEWAY_TOKEN}'\n"
+            "OPENAI_API_KEY=not-storage\nOTHER_URL=https://other.example.test\n"
+            "AWS_SECRET_ACCESS_KEY='${OPENAI_API_KEY}'\n"
         )
         monkeypatch.setattr(store, "REPOSITORY_ROOT", root)
         for name in store._CONFIG_NAMES:
@@ -164,11 +161,11 @@ def test_only_root_env_storage_names_are_loaded_and_environment_overrides(monkey
         config = store._config()
         assert config["MATHBANK_OBJECT_BUCKET"] == "process-bucket"
         assert config["AWS_ACCESS_KEY_ID"] == "fake-file-access"
-        assert config["AWS_SECRET_ACCESS_KEY"] == "${NEON_AI_GATEWAY_TOKEN}"
-        assert "NEON_AI_GATEWAY_TOKEN" not in config
+        assert config["AWS_SECRET_ACCESS_KEY"] == "${OPENAI_API_KEY}"
+        assert "OPENAI_API_KEY" not in config
         assert config["AWS_ENDPOINT_URL_S3"] == ""
         assert store._backend(config) == "s3"
-        with pytest.raises(store.ObjectStoreError, match="AWS_ENDPOINT_URL_S3"):
+        with pytest.raises(store.ObjectStoreError, match="AWS_REGION"):
             store.put_bytes(b"x", "bin")
     finally:
         shutil.rmtree(root)
@@ -232,6 +229,48 @@ def test_sdk_factory_uses_explicit_storage_credentials_and_sigv4(monkeypatch):
     assert captured["client"]["region_name"] == "us-east-1"
     assert captured["config"]["signature_version"] == "s3v4"
     assert captured["config"]["s3"] == {"addressing_style": "path"}
+
+
+def test_sdk_factory_defaults_to_aws_chain_and_virtual_hosting(monkeypatch):
+    config = {name: "" for name in store._CONFIG_NAMES}
+    config.update({"MATHBANK_OBJECT_BUCKET": "mathbank-runtime", "AWS_REGION": "us-east-2"})
+    captured = {}
+    boto3 = ModuleType("boto3")
+    botocore = ModuleType("botocore")
+    botocore_config = ModuleType("botocore.config")
+    botocore_config.Config = lambda **kwargs: kwargs
+    boto3.client = lambda service, **kwargs: captured.update(kwargs) or "fake-client"
+    monkeypatch.setitem(sys.modules, "boto3", boto3)
+    monkeypatch.setitem(sys.modules, "botocore", botocore)
+    monkeypatch.setitem(sys.modules, "botocore.config", botocore_config)
+    assert store._s3_client(config) == "fake-client"
+    assert captured["region_name"] == "us-east-2"
+    assert "endpoint_url" not in captured and "aws_access_key_id" not in captured
+    assert captured["config"]["s3"] == {"addressing_style": "virtual"}
+
+
+def test_named_profile_is_used_when_configured(monkeypatch):
+    config = {name: "" for name in store._CONFIG_NAMES}
+    config.update({"MATHBANK_OBJECT_BUCKET": "mathbank-runtime", "AWS_REGION": "us-east-2", "AWS_PROFILE": "dev"})
+    captured = {}
+
+    class Session:
+        def __init__(self, profile_name):
+            captured["profile"] = profile_name
+
+        def client(self, service, **kwargs):
+            return "profile-client"
+
+    boto3 = ModuleType("boto3")
+    boto3.Session = Session
+    botocore = ModuleType("botocore")
+    botocore_config = ModuleType("botocore.config")
+    botocore_config.Config = lambda **kwargs: kwargs
+    monkeypatch.setitem(sys.modules, "boto3", boto3)
+    monkeypatch.setitem(sys.modules, "botocore", botocore)
+    monkeypatch.setitem(sys.modules, "botocore.config", botocore_config)
+    assert store._s3_client(config) == "profile-client"
+    assert captured["profile"] == "dev"
 
 
 def test_real_sdk_shapes_validate_with_botocore_stub_without_network(s3, monkeypatch):

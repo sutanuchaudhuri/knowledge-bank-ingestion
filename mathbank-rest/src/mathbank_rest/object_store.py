@@ -1,13 +1,14 @@
 """Private S3 objects; filesystem storage is an explicit offline/development opt-in.
 
-S3 credentials come from process environment or the repository-root .env only. Neither Neon Auth
-nor AI Gateway credentials are storage credentials. Object bytes are always served through REST
-ownership/publication checks, never public or presigned URLs.
+Configuration comes from process environment or the repository-root .env only. Object bytes are
+always served through REST ownership/publication checks, never public or presigned URLs.
 
-Required Neon S3 configuration: AWS_ENDPOINT_URL_S3, AWS_REGION, AWS_ACCESS_KEY_ID,
-AWS_SECRET_ACCESS_KEY. MATHBANK_OBJECT_BUCKET (AWS_BUCKET_NAME alias) defaults to mathbank-runtime.
-Optional AWS_SESSION_TOKEN. Development-only: MATHBANK_OBJECT_BACKEND=filesystem and
-MATHBANK_OBJECT_ROOT (defaults to repository data/runtime_objects).
+Storage is AWS S3. Required: AWS_REGION and MATHBANK_OBJECT_BUCKET (AWS_BUCKET_NAME alias; defaults to
+mathbank-runtime). Credentials come from the standard AWS chain (Lambda/Fargate role, SSO or a
+profile, which AWS_PROFILE may name); static AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY (+ optional AWS_SESSION_TOKEN) are used
+only when both are set. AWS_ENDPOINT_URL_S3 is optional and only for an S3-compatible endpoint
+(MinIO, LocalStack). Development-only: MATHBANK_OBJECT_BACKEND=filesystem and MATHBANK_OBJECT_ROOT
+(defaults to repository data/runtime_objects).
 """
 from __future__ import annotations
 
@@ -28,17 +29,14 @@ _CONFIG_NAMES = (
     "MATHBANK_OBJECT_BACKEND", "MATHBANK_OBJECT_ROOT", "MATHBANK_OBJECT_BUCKET",
     "AWS_ENDPOINT_URL_S3", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
     "AWS_REGION", "AWS_SESSION_TOKEN",
-    "AWS_BUCKET_NAME",
+    "AWS_BUCKET_NAME", "AWS_PROFILE",
 )
 # AWS_REGION/AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY/AWS_SESSION_TOKEN are all reserved,
 # runtime-managed environment variables on AWS Lambda (confirmed live, requirements/63)
 # — Lambda always sets them to the function's *own execution role's* temporary
-# credentials/region, which is not the Neon S3-compatible storage credential this module
-# actually needs, and a Lambda deployment cannot set them to anything else. A
-# `MATHBANK_S3_*`-prefixed alias is checked first for exactly these four names (falling
-# back to the legacy bare `AWS_*` name otherwise), so a Lambda deployment can supply the
-# real storage credentials under non-colliding names while every existing local `.env`
-# keeps working completely unchanged.
+# credentials/region. On AWS the execution role is the intended credential, so no storage
+# secret is needed there. A `MATHBANK_S3_*`-prefixed alias is still checked first for these
+# names (falling back to the bare `AWS_*` name) for a deployment that must override them.
 _S3_ALIASES = {
     "AWS_ENDPOINT_URL_S3": "MATHBANK_S3_ENDPOINT_URL",
     "AWS_ACCESS_KEY_ID": "MATHBANK_S3_ACCESS_KEY_ID",
@@ -83,18 +81,22 @@ def _backend(config: dict[str, str]) -> str:
 
 
 def _s3_settings(config: dict[str, str]) -> dict[str, str]:
-    required = ("AWS_ENDPOINT_URL_S3", "AWS_REGION", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
-                "MATHBANK_OBJECT_BUCKET")
-    missing = [name for name in required if not config[name]]
+    missing = [name for name in ("AWS_REGION", "MATHBANK_OBJECT_BUCKET") if not config[name]]
     if missing:
         raise ObjectStoreError("S3 storage configuration missing: " + ", ".join(missing))
-    try:
-        parsed = urlsplit(config["AWS_ENDPOINT_URL_S3"])
-    except ValueError:
-        raise ObjectStoreError("AWS_ENDPOINT_URL_S3 must be a valid HTTPS endpoint") from None
-    if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
-            or parsed.query or parsed.fragment):
-        raise ObjectStoreError("AWS_ENDPOINT_URL_S3 must be a credential-free HTTPS endpoint")
+    if bool(config["AWS_ACCESS_KEY_ID"]) != bool(config["AWS_SECRET_ACCESS_KEY"]):
+        raise ObjectStoreError(
+            "S3 storage configuration incomplete: set both AWS_ACCESS_KEY_ID and "
+            "AWS_SECRET_ACCESS_KEY or neither"
+        )
+    if config["AWS_ENDPOINT_URL_S3"]:
+        try:
+            parsed = urlsplit(config["AWS_ENDPOINT_URL_S3"])
+        except ValueError:
+            raise ObjectStoreError("AWS_ENDPOINT_URL_S3 must be a valid HTTPS endpoint") from None
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                or parsed.query or parsed.fragment):
+            raise ObjectStoreError("AWS_ENDPOINT_URL_S3 must be a credential-free HTTPS endpoint")
     if not re.fullmatch(r"[a-z0-9-]{1,64}", config["AWS_REGION"]):
         raise ObjectStoreError("AWS_REGION must be a valid storage region")
     if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", config["MATHBANK_OBJECT_BUCKET"]):
@@ -107,13 +109,19 @@ def _s3_client(config: dict[str, str]):
         import boto3
         from botocore.config import Config
 
-        return boto3.client(
-            "s3", endpoint_url=config["AWS_ENDPOINT_URL_S3"],
-            aws_access_key_id=config["AWS_ACCESS_KEY_ID"],
-            aws_secret_access_key=config["AWS_SECRET_ACCESS_KEY"],
-            aws_session_token=config["AWS_SESSION_TOKEN"] or None,
-            region_name=config["AWS_REGION"],
-            config=Config(signature_version="s3v4", s3={"addressing_style": "path"},
+        kwargs: dict = {"region_name": config["AWS_REGION"]}
+        if config["AWS_ENDPOINT_URL_S3"]:
+            kwargs["endpoint_url"] = config["AWS_ENDPOINT_URL_S3"]
+        if config["AWS_ACCESS_KEY_ID"]:
+            kwargs["aws_access_key_id"] = config["AWS_ACCESS_KEY_ID"]
+            kwargs["aws_secret_access_key"] = config["AWS_SECRET_ACCESS_KEY"]
+            kwargs["aws_session_token"] = config["AWS_SESSION_TOKEN"] or None
+        # Path addressing only for custom S3-compatible endpoints; AWS uses virtual-hosted.
+        addressing = "path" if config["AWS_ENDPOINT_URL_S3"] else "virtual"
+        factory = boto3.Session(profile_name=config["AWS_PROFILE"]) if config.get("AWS_PROFILE") else boto3
+        return factory.client(
+            "s3", **kwargs,
+            config=Config(signature_version="s3v4", s3={"addressing_style": addressing},
                           connect_timeout=10, read_timeout=30, retries={"max_attempts": 2}),
         )
     except ImportError:

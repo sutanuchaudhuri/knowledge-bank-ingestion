@@ -39,6 +39,17 @@ Run focused tests with `.venv/bin/python -m pytest tests/test_session_storage.py
 Set `MATHBANK_TEST_POSTGRES=1` to additionally verify live event/state persistence
 across two separate database-service instances; the test deletes its own session.
 
+### DynamoDB sessions (`AGENT_SESSIONS_STORE=dynamodb`)
+
+PostgreSQL / `DatabaseSessionService` is the default. `AGENT_SESSIONS_STORE=dynamodb` (shell or `.env`) makes
+`server.py` and `lambda_handler.py` use `dynamodb_session_service.DynamoDBSessionService` instead, with no PostgreSQL
+settings needed. It is an adapter over mathbank-rest's `mb-agent-sessions` store (`mathbank_rest.stores.agent_sessions`), so the
+agent and the REST transcript routes share one key layout; install it with `pip install -e ../mathbank-rest` and give the
+process `DDB_ENV` / AWS credentials as for mathbank-rest. mathbank-rest must flip its own `AGENT_SESSIONS_STORE` together with
+the agent. The service keeps ADK's contract (optimistic `StaleSessionError`, `app:` / `user:` state merged on read, `temp:` never
+persisted); ADK is pinned to 2.11.x because it uses two private ADK helpers.
+`tests/test_dynamodb_session_service.py` runs it against moto (skipped without `moto` and mathbank-rest on the path).
+
 ## Architecture
 
 ```

@@ -129,6 +129,7 @@ class Workflow(WorkflowSummary):
 class WorkflowPage(StrictModel):
     workflows: list[WorkflowSummary]
     has_more: bool
+    next_token: str | None = None
 
 
 class ResourceSolution(StrictModel):
@@ -276,3 +277,86 @@ class Preview(StrictModel):
     history: list[PreviewHistory]
     transitions_used: int
     max_transitions: int
+
+
+# ---- Draft lifecycle, revision/preview history and strategy review (ORC-E01..E06; DynamoDB store) ----------
+class RenameWorkflow(StrictModel):
+    expected_hash: Digest
+    title: str = Field(min_length=1, max_length=200)
+
+    @model_validator(mode="after")
+    def nonblank(self):
+        if not self.title.strip():
+            raise ValueError("Title cannot be blank.")
+        return self
+
+
+class ArchiveWorkflow(StrictModel):
+    expected_hash: Digest
+
+
+class RevisionSummary(StrictModel):
+    revision: int
+    content_hash: Digest
+    author_id: str
+    strategy_code: str
+    created_at: datetime
+
+
+class RevisionPage(StrictModel):
+    revisions: list[RevisionSummary]
+    next_token: str | None = None
+
+
+class PreviewSummary(StrictModel):
+    preview_id: UUID
+    workflow_revision: int
+    content_hash: Digest
+    state_version: int
+    status: Literal["ACTIVE", "COMPLETE"]
+    created_at: datetime
+
+
+class PreviewPage(StrictModel):
+    previews: list[PreviewSummary]
+    next_token: str | None = None
+
+
+ReviewDecision = Literal["APPROVED", "REJECTED", "NEEDS_CHANGES"]
+
+
+class ReviewStrategy(StrictModel):
+    decision: ReviewDecision
+    notes: str | None = Field(default=None, max_length=4000)
+
+
+class StrategyReviewOut(StrictModel):
+    review_id: str
+    strategy_code: str
+    decision: ReviewDecision
+    reviewer_id: str
+    notes: str | None = None
+    decided_at: datetime
+
+
+class StrategyReviewPage(StrictModel):
+    reviews: list[StrategyReviewOut]
+    latest_decision: ReviewDecision | None = None
+    next_token: str | None = None
+
+
+class AuditRecord(StrictModel):
+    audit_id: str
+    actor_type: str
+    actor_id: str | None = None
+    action: str
+    entity_type: str
+    entity_id: str
+    after_state: dict | None = None
+    request_id: str | None = None
+    created_at: datetime
+
+
+class AuditPage(StrictModel):
+    records: list[AuditRecord]
+    next_token: str | None = None
