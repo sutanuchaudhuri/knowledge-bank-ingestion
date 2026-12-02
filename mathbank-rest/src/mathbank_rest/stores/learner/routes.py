@@ -19,16 +19,15 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import time
 import uuid
 from collections.abc import Iterator
 from typing import Any, NamedTuple
 
+from mathbank_rest import stores
 from mathbank_rest.models.ddb.learner import LearnerGap, LearnerProblem, LearnerProfile
 from mathbank_rest.models.manual.learner_routes import (
     WITHDRAWN_NOTE,
     AgentLinkItem,
-    FeedbackAudit,
     FeedbackItem,
     FeedbackOwner,
     RetrievalExclusion,
@@ -38,6 +37,8 @@ from mathbank_rest.models.manual.learner_routes import (
     UniqueOpenRoute,
 )
 from mathbank_rest.stores import ddb, typed
+from mathbank_rest.stores.agent_sessions.errors import SessionLinkedElsewhere
+from mathbank_rest.stores.audit import AuditEntry, audit_op
 from mathbank_rest.stores.errors import (
     ConditionFailed,
     InvalidToken,
@@ -49,7 +50,6 @@ from mathbank_rest.stores.learner.uow import LearnerUnitOfWork, run_idempotent, 
 
 CTX = "learner"
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-AUDIT_RETENTION_DAYS = 400
 MAX_LOADED = 5000                       # bound of the low-cardinality admin lists (feedback queue, agent links)
 OPEN_GAP_STATUSES = ("UNRESOLVED", "CONFIRMED")
 AUDIT_NULLABLE_KEYS = ("requested_node_id", "structural_validation", "retrieval_score")   # null in the PostgreSQL jsonb, dropped by DynamoDB
@@ -593,16 +593,8 @@ class RoutesDynamoDB:
 
     @staticmethod
     def _feedback_audit_op(feedback: FeedbackItem, actor: str | None, before: dict, after: dict):
-        actor_id, actor_type = actor or "system", "ADMIN" if actor else "SYSTEM"
-        audit_id, request_id = str(uuid.uuid4()), str(uuid.uuid4())
-        at = f"AT#{int(time.time() * 1_000_000):017d}#{audit_id}"
-        entry = FeedbackAudit(
-            PK=f"ENTITY#FEEDBACK#{feedback.feedback_id}", SK=at, GSI1PK=f"ACTOR#{actor_type}#{actor_id}", GSI1SK=at,
-            GSI2PK=f"REQ#{request_id}", GSI2SK=at, GSI3PK=f"AUDIT#{audit_id}", GSI3SK="AUDIT", audit_id=audit_id,
-            actor_type=actor_type, actor_id=actor_id, action="FEEDBACK_REVIEWED", entity_type="FEEDBACK",
-            entity_id=str(feedback.feedback_id), before_state=before, after_state=after, request_id=request_id,
-            created_at=ddb.now_iso(), ttl=ddb.epoch_after(AUDIT_RETENTION_DAYS))
-        return typed.tx_put(entry, ddb.NOT_EXISTS, label="audit")
+        return audit_op(AuditEntry("ADMIN" if actor else "SYSTEM", actor or "system", "FEEDBACK_REVIEWED", "FEEDBACK",
+                                   str(feedback.feedback_id), before_state=before, after_state=after, request_id=str(uuid.uuid4())))
 
     @staticmethod
     def _feedback_exclusion_op(node: str, problem_id: str, code: str | None, feedback_id: str, now: str):
@@ -725,6 +717,7 @@ class RoutesDynamoDB:
                 raise at.Conflict("agent session is linked to another student")
             link = typed.get(AgentLinkItem, pk, sk)
             uow = LearnerUnitOfWork(student_id)
+            self._mark_session_linked(uow, app_name, owner, session_id)
             if link is not None:
                 merged = {**(link.resolve("context") or {}), **(context or {})}
                 uow.update(AgentLinkItem, pk, sk, {"last_seen_at": ddb.now_iso(), "context": merged},
@@ -744,8 +737,15 @@ class RoutesDynamoDB:
 
         try:
             return with_retries(attempt, on=(UniqueViolation, ConditionFailed, StoreUnavailable), attempts=5)
-        except UniqueViolation:
+        except (UniqueViolation, SessionLinkedElsewhere):
             raise at.Conflict("agent session is linked to another student") from None
+
+    @staticmethod
+    def _mark_session_linked(uow: LearnerUnitOfWork, app_name: str, owner: str, session_id: str) -> None:
+        """With the ADK sessions on DynamoDB the link also stamps the SESSION item (requirement 70 W-AS5), in the same transaction."""
+        sessions = stores.get_store("agent_sessions")
+        if getattr(sessions, "backend", "") == "dynamodb":
+            uow.add(sessions.link_session_op(app_name, owner, session_id, owner))
 
     def get_agent_link(self, app_name: str, session_id: str) -> dict | None:
         """Ownership link of an ADK session through its sentinel (A38): ``student_id``, ``agent_user_id``, ``email``, ``surface``,

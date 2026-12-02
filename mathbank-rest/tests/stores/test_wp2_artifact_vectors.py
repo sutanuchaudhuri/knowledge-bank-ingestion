@@ -15,6 +15,7 @@ from mathbank_rest import artifact_runtime as ar
 from mathbank_rest import artifact_vectors as av
 from mathbank_rest import rate_limit, security
 from mathbank_rest.routers import artifacts as artifacts_router
+from mathbank_rest.stores.artifacts import postgres as artifacts_postgres
 from mathbank_rest.stores.errors import ValidationFailed
 from mathbank_rest.vector_catalog import DIMENSIONS, Family
 from mathbank_rest.vector_store import (
@@ -454,7 +455,7 @@ def client(monkeypatch):
     app = FastAPI()
     app.include_router(artifacts_router.router)
     app.include_router(artifacts_router.admin_router)
-    monkeypatch.setattr(artifacts_router, "engine", Engine(FakeConn()))
+    monkeypatch.setattr(artifacts_postgres, "engine", Engine(FakeConn()))
     monkeypatch.setattr(security.settings, "admin_api_key", "artifact-test-admin")
     return TestClient(app)
 

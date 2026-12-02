@@ -41,15 +41,14 @@ class Settings(BaseSettings):
 
     # Job queue backend (requirement 71 WP3). "postgres" (default) = today's behaviour: the worker polls the studio.*
     # tables with FOR UPDATE SKIP LOCKED. "dynamodb" = jobs live in mb-jobs and workers are woken by SQS (no polling of
-    # Postgres, so Neon can suspend while idle); it needs `mathbank-rest` importable and `pip install -e ".[dynamodb]"`.
+    # Postgres); it needs `mathbank-rest` importable and `pip install -e ".[dynamodb]"`.
     studio_jobs_backend: str = "postgres"
 
     # S3 object storage (Lambda deployment opt-in, requirements/63 — local dev keeps the
-    # filesystem backend above unchanged). Reuses mathbank-rest's already-provisioned
-    # Neon S3-compatible bucket under a `manim-studio/` key prefix, and the same
-    # MATHBANK_S3_* alias names object_store.py's Lambda deployment checks first (never
-    # the bare AWS_* names, which Lambda reserves for its own execution-role credentials
-    # — see GOTCHAS.md #40-class issues / mathbank-rest's object_store.py).
+    # filesystem backend above unchanged). Reuses mathbank-rest's AWS S3 runtime bucket under a
+    # `manim-studio/` key prefix. Credentials come from the execution role; the MATHBANK_S3_* values
+    # are optional overrides (custom endpoint, static keys) and are never the bare AWS_* names,
+    # which Lambda reserves.
     mathbank_object_backend: str = "filesystem"  # "filesystem" or "s3"
     mathbank_object_bucket: str = ""
     mathbank_object_key_prefix: str = "manim-studio/"

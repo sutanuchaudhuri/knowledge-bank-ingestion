@@ -52,7 +52,6 @@ from mathbank_rest.models.manual import learner_microcourse as mc
 from mathbank_rest.models.manual.learner_admin import (
     DAILY_EVENT_COLUMNS,
     ERASURE_PENDING_PK,
-    LearnerAdminAudit,
     LearnerApplied,
     LearnerTombstone,
     StudentDirectoryRow,
@@ -66,6 +65,7 @@ from mathbank_rest.models.manual.learner_outcomes import (
     OutcomeItem,
 )
 from mathbank_rest.stores import ddb, typed
+from mathbank_rest.stores.audit import AuditEntry, audit_op
 from mathbank_rest.stores.errors import (
     ConditionFailed,
     NotFound,
@@ -81,7 +81,6 @@ DIRECTORY_PK = "STUDENT_DIR"
 DIRECTORY_PAGE = 200
 DIRECTORY_MAX_PAGES = 25                     # pages read per request while a q/status filter is thinning the directory
 PROFILE_STATUSES = ("ACTIVE", "DISABLED", "DELETED", "ERASING")
-AUDIT_RETENTION_DAYS = 400
 OFFLOAD_PREFIX = "offload/learner/students/{sid}/"
 TX_CHUNK = 100
 APPLIED_TTL_DAYS = 2
@@ -113,16 +112,8 @@ def _adm_audit_op(actor_id: str | None, action: str, entity_type: str, entity_id
                   after: dict | None) -> ddb.TxOp:
     """The ``mb-audit`` Put of one staff mutation, to be added to the mutation's own transaction."""
     actor = actor_id or "system"
-    actor_type = "SYSTEM" if actor.startswith("system") else "ADMIN"
-    audit_id, request_id = str(uuid.uuid4()), str(uuid.uuid4())
-    at = f"AT#{int(time.time() * 1_000_000):017d}#{audit_id}"
-    entry = LearnerAdminAudit(
-        PK=f"ENTITY#{entity_type}#{entity_id}", SK=at, GSI1PK=f"ACTOR#{actor_type}#{actor}", GSI1SK=at,
-        GSI2PK=f"REQ#{request_id}", GSI2SK=at, GSI3PK=f"AUDIT#{audit_id}", GSI3SK="AUDIT", audit_id=audit_id,
-        actor_type=actor_type, actor_id=actor, action=action, entity_type=entity_type, entity_id=entity_id,
-        before_state=before, after_state=after, request_id=request_id, created_at=ddb.now_iso(),
-        ttl=ddb.epoch_after(AUDIT_RETENTION_DAYS))
-    return typed.tx_put(entry, ddb.NOT_EXISTS, label="audit")
+    return audit_op(AuditEntry("SYSTEM" if actor.startswith("system") else "ADMIN", actor, action, entity_type, entity_id,
+                               before_state=before, after_state=after, request_id=str(uuid.uuid4())))
 
 
 def _adm_expected(profile: IdentityProfile) -> dict | None:

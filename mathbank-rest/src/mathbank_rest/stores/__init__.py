@@ -31,7 +31,8 @@ CONTEXTS: tuple[str, ...] = (
     "agent_sessions", "audit",
 )
 BACKENDS = ("postgres", "dynamodb")
-READ_PREFIXES = ("get_", "list_", "read_", "find_", "count_", "exists_", "search_", "load_", "query_", "fetch_")
+READ_PREFIXES = ("get_", "list_", "read_", "find_", "count_", "exists_", "search_", "load_", "query_", "fetch_",
+                 "lookup_", "read", "current", "frames")      # the last four: the geometry repository's fixed read names
 
 # ctx -> backend -> "module:Class". Filled as each work package lands its implementation.
 IMPLEMENTATIONS: dict[str, dict[str, str]] = {ctx: {} for ctx in CONTEXTS}
@@ -156,10 +157,24 @@ for _ctx, _backend, _target in (
     ("learner", "dynamodb", "mathbank_rest.stores.learner:DynamoDBLearnerStore"),
     ("exam", "postgres", "mathbank_rest.stores.exam:PostgresExamStore"),
     ("exam", "dynamodb", "mathbank_rest.stores.exam:DynamoDBExamStore"),
+    ("live", "postgres", "mathbank_rest.stores.live:PostgresLiveStore"),
+    ("live", "dynamodb", "mathbank_rest.stores.live:DynamoDBLiveStore"),
     ("jobs", "postgres", "mathbank_rest.stores.jobs:PostgresJobsStore"),
     ("jobs", "dynamodb", "mathbank_rest.stores.jobs:DynamoDBJobsStore"),
     ("notify", "postgres", "mathbank_rest.stores.notify:PostgresNotifyStore"),
     ("notify", "dynamodb", "mathbank_rest.stores.notify:DynamoDBNotifyStore"),
+    ("media", "postgres", "mathbank_rest.stores.media:PostgresMediaStore"),
+    ("media", "dynamodb", "mathbank_rest.stores.media:DynamoDBMediaStore"),
+    ("artifacts", "postgres", "mathbank_rest.stores.artifacts:PostgresArtifactsStore"),
+    ("artifacts", "dynamodb", "mathbank_rest.stores.artifacts:DynamoDBArtifactsStore"),
+    ("geometry", "postgres", "mathbank_rest.stores.geometry:PostgresGeometryStore"),
+    ("geometry", "dynamodb", "mathbank_rest.stores.geometry:DynamoDBGeometryStore"),
+    ("socratic", "postgres", "mathbank_rest.stores.socratic:PostgresSocraticStore"),
+    ("socratic", "dynamodb", "mathbank_rest.stores.socratic:DynamoDBSocraticStore"),
+    ("agent_sessions", "postgres", "mathbank_rest.stores.agent_sessions:PostgresAgentSessionsStore"),
+    ("agent_sessions", "dynamodb", "mathbank_rest.stores.agent_sessions:DynamoDBAgentSessionsStore"),
+    ("audit", "postgres", "mathbank_rest.stores.audit:PostgresAuditStore"),
+    ("audit", "dynamodb", "mathbank_rest.stores.audit:DynamoDBAuditStore"),
 ):
     IMPLEMENTATIONS[_ctx][_backend] = _target
 

@@ -1,5 +1,5 @@
 """CDK stack: `mathbank-rest` as a Lambda container image + Function URL
-(requirements/62 §4, requirements/63). No VPC (Neon/AuraDB are public TLS endpoints —
+(requirements/62 §4, requirements/63). No VPC (Postgres/AuraDB are public TLS endpoints —
 confirmed in doc 62 §2/§9) and no API Gateway (a Function URL is the cheapest front door
 for a single-function dev deployment — doc 62 §4.1).
 """
@@ -9,6 +9,7 @@ from pathlib import Path
 
 from aws_cdk import CfnOutput, Duration, Stack
 from aws_cdk import aws_ecr_assets as ecr_assets
+from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
 from constructs import Construct
 
@@ -19,14 +20,12 @@ SERVICE = "mathbank-rest"
 
 # Non-secret config, read straight from the local .env and written as literal Lambda
 # environment variables (see ssm_config.py's module docstring for the security
-# rationale). AWS_REGION/AWS_ACCESS_KEY_ID are deliberately excluded — both are
-# Lambda-reserved names (see object_store.py's MATHBANK_S3_* alias fix, requirements/63)
-# and are set below instead, under their non-colliding alias names.
+# rationale). AWS_REGION/AWS_ACCESS_KEY_ID are Lambda-reserved names and are never set;
+# the function's execution role supplies S3 credentials.
 PLAIN_ENV_KEYS = [
     "POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_DB", "POSTGRES_USER", "POSTGRES_SSLMODE",
     "NEO4J_URI", "NEO4J_USER",
-    "NEON_AI_GATEWAY_BASE_URL",
-    "MATHBANK_OBJECT_BUCKET", "MATHBANK_OBJECT_BACKEND", "MATHBANK_RUNTIME_AI_PROVIDER",
+    "MATHBANK_OBJECT_BACKEND", "MATHBANK_RUNTIME_AI_PROVIDER",
     "MANIM_STUDIO_BASE_URL",
 ]
 
@@ -38,7 +37,6 @@ SECRET_KEY_TARGETS = {
     "JWT_SECRET": "JWT_SECRET",
     "ADMIN_API_KEY": "ADMIN_API_KEY",
     "OPENAI_API_KEY": "OPENAI_API_KEY",
-    "AWS_SECRET_ACCESS_KEY": "MATHBANK_S3_SECRET_ACCESS_KEY",
 }
 
 
@@ -62,15 +60,10 @@ class RestServiceStack(Stack):
         env_values = _parse_env_file(REPO_ROOT / SERVICE / ".env")
         environment = plain_env_vars(env_values, PLAIN_ENV_KEYS)
 
-        # Neon's S3-compatible storage endpoint/region, under the MATHBANK_S3_* alias
-        # names object_store.py now checks first — never the bare AWS_* names, which
-        # Lambda reserves for its own execution-role credentials/region.
-        if env_values.get("AWS_ENDPOINT_URL_S3"):
-            environment["MATHBANK_S3_ENDPOINT_URL"] = env_values["AWS_ENDPOINT_URL_S3"]
-        if env_values.get("AWS_REGION"):
-            environment["MATHBANK_S3_REGION"] = env_values["AWS_REGION"]
-        if env_values.get("AWS_ACCESS_KEY_ID"):
-            environment["MATHBANK_S3_ACCESS_KEY_ID"] = env_values["AWS_ACCESS_KEY_ID"]
+        # Private AWS S3 runtime bucket (mathbank-db `aws.s3.provision`); the execution role
+        # is the credential, so the app needs no storage key, endpoint or region override.
+        object_bucket = env_values.get("MATHBANK_OBJECT_BUCKET") or f"mathbank-runtime-dev-{self.account}"
+        environment["MATHBANK_OBJECT_BUCKET"] = object_bucket
 
         fn = lambda_.DockerImageFunction(
             self, "RestFunction",
@@ -89,6 +82,11 @@ class RestServiceStack(Stack):
             timeout=Duration.seconds(60),
             environment=environment,
         )
+
+        fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+            resources=[f"arn:aws:s3:::{object_bucket}/*"],
+        ))
 
         # Secrets present in .env get fetched from SSM at cold start (lambda_handler.py)
         # — see ssm_config.py's module docstring for why this replaces a dynamic

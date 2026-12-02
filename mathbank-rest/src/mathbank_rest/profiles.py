@@ -63,6 +63,7 @@ ROUTERS: dict[str, tuple[str, str]] = {
     "theorems_student": ("mathbank_rest.routers.theorems", "student_router"),
     "admin_content": ("mathbank_rest.routers.admin_content", "router"),
     "admin_learner": ("mathbank_rest.routers.admin_learner", "router"),
+    "admin_audit": ("mathbank_rest.routers.admin_audit", "router"),
 }
 
 # Authoring plane: stays on PostgreSQL (requirement 70 C7).
@@ -79,16 +80,16 @@ SOCRATIC_ROUTERS: tuple[str, ...] = ("socratic",)
 # WP4/WP5 gates: tests/stores/test_wp4_gate_zero_postgres.py and test_wp5_gate_zero_postgres.py (the runtime app, every SQLAlchemy
 # engine replaced by the runtime guard, learner/content/vector stores on AWS). A router may join only with every route store-backed.
 RUNTIME_ROUTERS: tuple[str, ...] = (
+    "attempt_media", "artifacts", "geometry_scenes", "geometry_interpretation",      # WP8
     "v1", "learner", "step_runtime", "micro_course_student", "theorems_student", "tutoring_routes_student", "notifications",
+    "live", "fluid",
+    "agent_sessions", "admin_audit",                                                   # WP9
 )
 
 # Runtime-facing routers still on PostgreSQL SQL, with the work package that moves them.
 RUNTIME_PENDING: dict[str, str] = {
     "tutor": "WP4", "pedagogy": "WP4",
     "quiz_runtime": "WP6", "exam_integration": "WP6",
-    "live": "WP7", "fluid": "WP7",
-    "attempt_media": "WP8", "artifacts": "WP8", "geometry_interpretation": "WP8", "geometry_scenes": "WP8",
-    "agent_sessions": "WP9",
 }
 
 PROFILES: dict[str, tuple[str, ...]] = {

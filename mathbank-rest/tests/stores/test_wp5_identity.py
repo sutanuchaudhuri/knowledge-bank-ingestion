@@ -10,6 +10,7 @@ import time
 import uuid
 
 import pytest
+import wp9_support
 from fastapi import HTTPException
 
 from mathbank_rest import security, stores
@@ -35,6 +36,7 @@ PASSWORD = "correct horse battery"
 
 @pytest.fixture()
 def store(ddb):
+    wp9_support.create_table(ddb, "audit")      # a status change and its mb-audit row are one transaction
     return IdentityDynamoDB()
 
 
@@ -202,6 +204,19 @@ def test_touch_last_login_stamps_without_bumping_the_version_and_skips_inactive(
 
 
 # ------------------------------------------------------------------------------------------------ T4
+
+def test_a_status_change_writes_its_audit_row_in_the_same_transaction(store):
+    sid = register(store)["student_id"]
+    store.set_student_status(sid, "DISABLED", "staff:7")
+    store.set_student_status(sid, "DISABLED", "staff:7")                  # idempotent: no second row
+    store.set_student_status(sid, "ACTIVE", "service:admin-key")
+    rows = wp9_support.all_items("audit")
+    assert sorted((r["action"], r["actor_id"], r["actor_auth"]) for r in rows) == [
+        ("STUDENT_DISABLED", "staff:7", "cognito"), ("STUDENT_ENABLED", "service:admin-key", "admin_key")]
+    disabled = next(r for r in rows if r["action"] == "STUDENT_DISABLED")
+    assert disabled["PK"] == f"ENTITY#STUDENT#{sid}" and disabled["before_state"] == {"status": "ACTIVE"} \
+        and disabled["after_state"] == {"status": "DISABLED"}
+
 
 def test_disable_and_enable_cycle_bumps_token_version_once_and_audits(store, monkeypatch):
     audited = []

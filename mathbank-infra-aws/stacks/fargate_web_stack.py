@@ -43,19 +43,6 @@ from .ssm_config import SECRET_ENV_KEYS, ssm_parameter_name
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-# Lambda reserves these names for its own runtime-injected credentials (requirements/63);
-# Fargate does not, but the AWS SDK's default credential chain still checks the bare
-# AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY env vars *before* the task role, so passing
-# Neon's S3-compatible credentials under those exact names would hijack every other AWS
-# SDK client in the container (Cognito, SSM) into authenticating as Neon's key instead of
-# the real task role — confirmed live. Always alias on the way in, never pass bare.
-_AWS_RESERVED_LOOKING_KEYS = {
-    "AWS_ACCESS_KEY_ID": "MATHBANK_S3_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY": "MATHBANK_S3_SECRET_ACCESS_KEY",
-    "AWS_ENDPOINT_URL_S3": "MATHBANK_S3_ENDPOINT_URL",
-}
-
-
 def _parse_env_file(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
     if not path.is_file():
@@ -111,8 +98,7 @@ class FargateWebStack(Stack):
                 value = env_values.get(key)
                 if value is None:
                     continue
-                target = _AWS_RESERVED_LOOKING_KEYS.get(key, key)
-                environment[target] = value
+                environment[key] = value
             environment.update(app.env_overrides)
 
             task_def = ecs.FargateTaskDefinition(
@@ -129,7 +115,7 @@ class FargateWebStack(Stack):
             if present_secrets:
                 environment["MATHBANK_SSM_PREFIX"] = f"/mathbank/dev/{app.service}"
                 environment["MATHBANK_SECRET_MAP"] = ",".join(
-                    f"{k}={_AWS_RESERVED_LOOKING_KEYS.get(k, k)}" for k in present_secrets
+                    f"{k}={k}" for k in present_secrets
                 )
                 task_def.task_role.add_to_principal_policy(
                     iam.PolicyStatement(

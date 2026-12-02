@@ -235,9 +235,9 @@ def embedding_profile() -> dict:
     def setting(name, default=""):
         return os.environ.get(name, values.get(name) or default)
     provider = setting("ARTIFACT_EMBEDDING_PROVIDER", "direct_openai")
-    model = setting("ARTIFACT_EMBEDDING_MODEL", EMBEDDING_MODEL if provider == "direct_openai" else "")
-    dimensions = setting("ARTIFACT_EMBEDDING_DIMENSIONS", "1536" if provider == "direct_openai" else "")
-    if provider not in ("direct_openai", "gateway") or not model or not str(dimensions).isdecimal():
+    model = setting("ARTIFACT_EMBEDDING_MODEL", EMBEDDING_MODEL)
+    dimensions = setting("ARTIFACT_EMBEDDING_DIMENSIONS", "1536")
+    if provider != "direct_openai" or not model or not str(dimensions).isdecimal():
         raise ArtifactError("EMBEDDING_CONFIGURATION_UNAVAILABLE",
                             "configure artifact embedding provider, model and verified dimensions", 503)
     dimension = int(dimensions)
@@ -248,15 +248,11 @@ def embedding_profile() -> dict:
 
 def _openai_embedding(source: str) -> list[float]:
     profile = embedding_profile()
-    if profile["provider"] == "gateway":
-        from mathbank_rest.runtime_ai import gateway_client
-        api = gateway_client()
-    else:
-        from mathbank_rest.runtime_ai import speech_client
-        api = speech_client()
+    from mathbank_rest.runtime_ai import speech_client
+    api = speech_client()
 
     kwargs = {"model": profile["model"], "input": [source]}
-    if profile["provider"] == "direct_openai" and profile["model"].startswith("text-embedding-3-"):
+    if profile["model"].startswith("text-embedding-3-"):
         kwargs["dimensions"] = profile["dimensions"]
     response = api.embeddings.create(**kwargs)
     return response.data[0].embedding
@@ -1248,7 +1244,8 @@ def _unavailable(mode: str, reason: str, **extra) -> dict:
     return {"mode": mode, "status": "UNAVAILABLE", "reason": reason, "results": [], **extra}
 
 
-def _semantic_s3(conn, body: SearchBody, actor: dict, *, vector: list[float] | None = None, exclude: str | None = None) -> dict:
+def _semantic_s3(conn, body: SearchBody, actor: dict, *, vector: list[float] | None = None, exclude: str | None = None,
+                  hydrate=None) -> dict:
     """Semantic search / similar over S3 Vectors (ART-F05, ART-F16, ART-E08). ``vector`` is given by ``similar``."""
     mode = "SEMANTIC"
     is_staff = actor["role"] == "ADMIN"
@@ -1280,7 +1277,8 @@ def _semantic_s3(conn, body: SearchBody, actor: dict, *, vector: list[float] | N
         status=None if is_staff else "PUBLISHED", concept_tags=_one_tag(body.concept_id), skill_tags=_one_tag(body.skill_id),
         theorem_tags=_one_tag(body.theorem_id), top_k=vector_store.MAX_TOP_K)
     candidates = [h for h in hits if h.bundle_id != exclude]
-    bundles = _hydrate_bundles(conn, [h.bundle_id for h in candidates])
+    ids = [h.bundle_id for h in candidates]
+    bundles = hydrate(ids) if hydrate is not None else _hydrate_bundles(conn, ids)      # the DynamoDB store hydrates from mb-artifacts
     rows = []
     for h in candidates:
         b = bundles.get(h.bundle_id)

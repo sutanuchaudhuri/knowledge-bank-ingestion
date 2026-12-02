@@ -7,12 +7,9 @@ import json
 from sqlalchemy import text
 
 from mathbank_rest.attempt_media_models import Assessment, Transcript
-
-
-class MediaError(Exception):
-    def __init__(self, status: int, code: str):
-        self.status_code, self.code = status, code
-        super().__init__(code)
+from mathbank_rest.stores.media.errors import (
+    MediaError,
+)
 
 
 def submission(conn, sid, actor, *, lock=False, expected=None):

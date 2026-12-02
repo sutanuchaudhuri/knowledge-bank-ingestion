@@ -31,6 +31,7 @@ from aws_cdk import CfnOutput, Duration, Size, Stack
 from aws_cdk import aws_ecr_assets as ecr_assets
 from aws_cdk import aws_events as events
 from aws_cdk import aws_events_targets as events_targets
+from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
 from constructs import Construct
 
@@ -44,18 +45,12 @@ SERVICE_DIR = REPO_ROOT / SERVICE
 # environment variables (same rationale as RestServiceStack's own PLAIN_ENV_KEYS).
 PLAIN_ENV_KEYS = [
     "POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_DB", "POSTGRES_USER", "POSTGRES_SSLMODE",
-    "MATHBANK_OBJECT_BUCKET",
 ]
 
 SECRET_KEY_TARGETS = {
     "POSTGRES_PASSWORD": "POSTGRES_PASSWORD",
     "OPENAI_API_KEY": "OPENAI_API_KEY",
     "ADMIN_API_KEY": "ADMIN_API_KEY",
-    # Same Neon S3-compatible credential mathbank-rest uses (its own .env is the
-    # original source; copied into this service's .env — requirements/63), under the
-    # MATHBANK_S3_* alias object_store.py's S3 backend checks first — never the bare
-    # AWS_* names, which Lambda reserves for its own execution-role credentials.
-    "AWS_SECRET_ACCESS_KEY": "MATHBANK_S3_SECRET_ACCESS_KEY",
 }
 
 
@@ -85,12 +80,8 @@ class ManimStudioServiceStack(Stack):
         env_values = _parse_env_file(SERVICE_DIR / ".env")
         environment = plain_env_vars(env_values, PLAIN_ENV_KEYS)
         environment["MATHBANK_OBJECT_BACKEND"] = "s3"
-        if env_values.get("AWS_ENDPOINT_URL_S3"):
-            environment["MATHBANK_S3_ENDPOINT_URL"] = env_values["AWS_ENDPOINT_URL_S3"]
-        if env_values.get("AWS_REGION"):
-            environment["MATHBANK_S3_REGION"] = env_values["AWS_REGION"]
-        if env_values.get("AWS_ACCESS_KEY_ID"):
-            environment["MATHBANK_S3_ACCESS_KEY_ID"] = env_values["AWS_ACCESS_KEY_ID"]
+        object_bucket = env_values.get("MATHBANK_OBJECT_BUCKET") or f"mathbank-runtime-dev-{self.account}"
+        environment["MATHBANK_OBJECT_BUCKET"] = object_bucket
         # Points the research agent's bundled mathbank-mcp-competitions stdio subprocess
         # at the already-deployed mathbank-rest Lambda, not localhost (same cross-stack
         # pattern as AgentServiceStack/McpCompetitionsServiceStack).
@@ -147,6 +138,10 @@ class ManimStudioServiceStack(Stack):
             secret_env = grant_and_map_secrets(self, fn, SERVICE, present_secrets)
             for key, value in secret_env.items():
                 fn.add_environment(key, value)
+            fn.add_to_role_policy(iam.PolicyStatement(
+                actions=["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+                resources=[f"arn:aws:s3:::{object_bucket}/manim-studio/*"],
+            ))
 
         url = api_fn.add_function_url(auth_type=lambda_.FunctionUrlAuthType.NONE)
         self.function_url = url.url

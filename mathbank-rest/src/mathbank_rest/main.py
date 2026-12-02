@@ -9,6 +9,7 @@ from mathbank_rest.openapi_tags import OPENAPI_TAGS
 from mathbank_rest.routers.admin import router as admin_router
 from mathbank_rest.routers.admin_activities import binding_router as admin_activity_bindings_router
 from mathbank_rest.routers.admin_activities import router as admin_activities_router
+from mathbank_rest.routers.admin_audit import router as admin_audit_router
 from mathbank_rest.routers.admin_content import router as admin_content_router
 from mathbank_rest.routers.admin_corpus import router as admin_corpus_router
 from mathbank_rest.routers.admin_imports import router as admin_imports_router
@@ -99,6 +100,7 @@ app.include_router(theorems_admin_router)
 app.include_router(theorems_student_router)
 app.include_router(admin_content_router)
 app.include_router(admin_learner_router)
+app.include_router(admin_audit_router)
 
 
 @app.get("/health", tags=["ops"])

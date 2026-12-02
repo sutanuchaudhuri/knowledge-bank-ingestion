@@ -9,13 +9,15 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-from mathbank_rest import socratic_auth
+from mathbank_rest import socratic_auth, stores
 from mathbank_rest.db.postgres import engine
 from mathbank_rest.routers.socratic import router
+from mathbank_rest.stores.errors import install_error_handlers
 
 app = FastAPI(title="MathBank Socratic Studio", version="0.1.0", docs_url=None, redoc_url=None,
               description="Prototype draft persistence only. No evaluation, model jobs or publication.")
 app.include_router(router)
+install_error_handlers(app)
 
 
 @app.middleware("http")
@@ -34,10 +36,18 @@ async def response_headers(request, call_next):
     return response
 
 
+_HEALTH_OK = {"ok": True, "prototype_only": True, "evaluation_available": True,
+              "evaluation_scope": "SYNTHETIC_PREVIEW_DETERMINISTIC", "model_jobs_available": False}
+
+
 @app.get("/health")
 def health():
     """Check configured auth and exact isolated tables, not user data or provider login."""
     socratic_auth.configured()
+    store = stores.get_store("socratic")
+    if getattr(store, "backend", "postgres") != "postgres":
+        store.read_ready()
+        return _HEALTH_OK
     try:
         with engine.begin() as conn:
             conn.execute(text("SET LOCAL statement_timeout = '5s'"))
@@ -53,8 +63,7 @@ def health():
             raise HTTPException(503, "Socratic schema is not ready.")
     except SQLAlchemyError:
         raise socratic_auth.fail(503, "SOCRATIC_STORAGE_UNAVAILABLE", "Draft storage is unavailable.") from None
-    return {"ok": True, "prototype_only": True, "evaluation_available": True,
-            "evaluation_scope": "SYNTHETIC_PREVIEW_DETERMINISTIC", "model_jobs_available": False}
+    return _HEALTH_OK
 
 
 static_dir = Path(os.environ.get("SOCRATIC_STATIC_DIR", "/var/task/studio"))

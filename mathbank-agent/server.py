@@ -11,9 +11,11 @@ import uvicorn
 from dotenv import load_dotenv
 from google.adk.cli.fast_api import get_fast_api_app
 from google.adk.cli.service_registry import get_service_registry
-from google.adk.sessions import DatabaseSessionService
+from google.adk.sessions import BaseSessionService
 from session_config import (
     ROOT,
+    agent_sessions_store,
+    create_dynamodb_session_service,
     create_session_service,
     prepare_session_schema,
     session_database_url,
@@ -24,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "mathbank-script
 from project_env import load_project_openai  # noqa: E402
 
 
-async def check_session_storage(service: DatabaseSessionService) -> None:
+async def check_session_storage(service: BaseSessionService) -> None:
     try:
         await service.list_sessions(app_name="mathbank_tutor", user_id="startup-check")
     finally:
@@ -39,20 +41,27 @@ def main() -> None:
     args = parser.parse_args()
     load_dotenv(ROOT / ".env")
     load_project_openai(ROOT / ".env")
-    url = session_database_url()
-    try:
-        prepare_session_schema(url)
-        asyncio.run(check_session_storage(create_session_service(url)))
-    except (psycopg.Error, SQLAlchemyError):
-        # Driver exceptions can include connection details. Never print them.
-        raise SystemExit(
-            "Postgres session storage initialization failed. Check connectivity, "
-            "credentials, SSL settings and CREATE permission for agent_sessions."
-        ) from None
-    print("Agent sessions: Postgres / agent_sessions (connection verified)", flush=True)
-    get_service_registry().register_session_service(
-        "mathbank-postgres", lambda uri, **kwargs: create_session_service(url)
-    )
+    if agent_sessions_store() == "dynamodb":
+        asyncio.run(check_session_storage(create_dynamodb_session_service()))
+        print("Agent sessions: DynamoDB / mb-agent-sessions (access verified)", flush=True)
+        get_service_registry().register_session_service(
+            "mathbank-postgres", lambda uri, **kwargs: create_dynamodb_session_service()
+        )
+    else:
+        url = session_database_url()
+        try:
+            prepare_session_schema(url)
+            asyncio.run(check_session_storage(create_session_service(url)))
+        except (psycopg.Error, SQLAlchemyError):
+            # Driver exceptions can include connection details. Never print them.
+            raise SystemExit(
+                "Postgres session storage initialization failed. Check connectivity, "
+                "credentials, SSL settings and CREATE permission for agent_sessions."
+            ) from None
+        print("Agent sessions: Postgres / agent_sessions (connection verified)", flush=True)
+        get_service_registry().register_session_service(
+            "mathbank-postgres", lambda uri, **kwargs: create_session_service(url)
+        )
     app = get_fast_api_app(
         agents_dir=str(ROOT / "agents"),
         session_service_uri="mathbank-postgres://sessions",

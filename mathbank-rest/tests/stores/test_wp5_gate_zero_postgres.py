@@ -14,6 +14,7 @@ from __future__ import annotations
 import sys
 
 import pytest
+import wp9_support
 from fastapi.testclient import TestClient
 from sqlalchemy.engine import Engine
 from test_wp4_catalog import seed as seed_catalog
@@ -35,6 +36,7 @@ ADMIN = {"X-Admin-Api-Key": "gate-key"}
 def runtime(content_table, monkeypatch):
     for k, v in (("content_store", "dynamodb"), ("learner_store", "dynamodb"), ("admin_api_key", "gate-key")):
         monkeypatch.setattr(settings, k, v)
+    wp9_support.create_table(content_table, "audit")     # the account change of the journey writes its mb-audit row
     catalog._CATALOGUES.clear()
     seed_catalog()
     seed_content()

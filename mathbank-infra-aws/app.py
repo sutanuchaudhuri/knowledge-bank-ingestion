@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CDK app entrypoint (requirements/62, requirements/63).
 
-Region is fixed to us-east-2, co-located with the confirmed Neon Postgres/S3 region
+Region is fixed to us-east-2, co-located with the Postgres/AuraDB region
 (doc 62 §2) — override via CDK_DEFAULT_REGION only if that changes.
 """
 from __future__ import annotations
@@ -92,14 +92,12 @@ FargateWebStack(
             plain_env_keys=[
                 "MATHBANK_REST_BASE_URL", "NEO4J_URI", "NEO4J_USER", "AWS_REGION",
                 "COGNITO_USER_POOL_ID", "COGNITO_CLIENT_ID", "COGNITO_ADMIN_GROUP",
-                "ADMIN_LOGIN_USERNAME", "AWS_ENDPOINT_URL_S3", "AWS_ACCESS_KEY_ID",
-                "NEON_AI_GATEWAY_BASE_URL", "MATHBANK_OBJECT_BUCKET",
-                "MATHBANK_OBJECT_BACKEND", "MATHBANK_RUNTIME_AI_PROVIDER",
+                "ADMIN_LOGIN_USERNAME",
             ],
             secret_keys=[
                 "NEO4J_PASSWORD", "MATHBANK_ADMIN_API_KEY", "ADMIN_LOGIN_PASSWORD",
                 "ADMIN_SESSION_SECRET", "COGNITO_CLIENT_SECRET", "OPENAI_API_KEY",
-                "ELEVEN_API_KEY", "AWS_SECRET_ACCESS_KEY", "NEON_AI_GATEWAY_TOKEN",
+                "ELEVEN_API_KEY",
             ],
             env_overrides={
                 "MATHBANK_REST_BASE_URL": rest_stack.function_url.rstrip("/"),
@@ -112,16 +110,13 @@ FargateWebStack(
             dockerfile="Dockerfile.fargate", build_context=REPO_ROOT_PATH / "mathbank-live",
             build_contexts=_WIDGETS_CTX,
             plain_env_keys=[
-                "MATHBANK_REST_BASE_URL", "LIVE_PORT", "AWS_REGION", "AWS_ENDPOINT_URL_S3",
-                "AWS_ACCESS_KEY_ID", "NEON_AI_GATEWAY_BASE_URL", "MATHBANK_OBJECT_BUCKET",
-                "MATHBANK_OBJECT_BACKEND", "MATHBANK_RUNTIME_AI_PROVIDER",
+                "MATHBANK_REST_BASE_URL", "LIVE_PORT", "AWS_REGION",
                 "COGNITO_USER_POOL_ID", "COGNITO_ADMIN_GROUP", "COGNITO_CLIENT_ID",
                 "ADMIN_LOGIN_USERNAME",
             ],
             secret_keys=[
                 "ELEVEN_API_KEY", "MATHBANK_ADMIN_API_KEY", "ADMIN_LOGIN_PASSWORD",
-                "ADMIN_SESSION_SECRET", "AWS_SECRET_ACCESS_KEY", "NEON_AI_GATEWAY_TOKEN",
-                "COGNITO_CLIENT_SECRET",
+                "ADMIN_SESSION_SECRET", "COGNITO_CLIENT_SECRET",
             ],
             env_overrides={"MATHBANK_REST_BASE_URL": rest_stack.function_url.rstrip("/")},
             needs_cognito=True,

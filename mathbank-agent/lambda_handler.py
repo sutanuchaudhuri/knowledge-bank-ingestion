@@ -37,29 +37,37 @@ import asyncio  # noqa: E402
 
 from google.adk.cli.fast_api import get_fast_api_app  # noqa: E402
 from google.adk.cli.service_registry import get_service_registry  # noqa: E402
-from google.adk.sessions import DatabaseSessionService  # noqa: E402
+from google.adk.sessions import BaseSessionService  # noqa: E402
 from mangum import Mangum  # noqa: E402
 from session_config import (  # noqa: E402
     ROOT,
+    agent_sessions_store,
+    create_dynamodb_session_service,
     create_session_service,
     prepare_session_schema,
     session_database_url,
 )
 
 
-async def _check_session_storage(service: DatabaseSessionService) -> None:
+async def _check_session_storage(service: BaseSessionService) -> None:
     try:
         await service.list_sessions(app_name="mathbank_tutor", user_id="startup-check")
     finally:
         await service.close()
 
 
-_url = session_database_url()
-prepare_session_schema(_url)
-asyncio.run(_check_session_storage(create_session_service(_url)))
-get_service_registry().register_session_service(
-    "mathbank-postgres", lambda uri, **kwargs: create_session_service(_url)
-)
+if agent_sessions_store() == "dynamodb":
+    asyncio.run(_check_session_storage(create_dynamodb_session_service()))
+    get_service_registry().register_session_service(
+        "mathbank-postgres", lambda uri, **kwargs: create_dynamodb_session_service()
+    )
+else:
+    _url = session_database_url()
+    prepare_session_schema(_url)
+    asyncio.run(_check_session_storage(create_session_service(_url)))
+    get_service_registry().register_session_service(
+        "mathbank-postgres", lambda uri, **kwargs: create_session_service(_url)
+    )
 
 app = get_fast_api_app(
     agents_dir=str(ROOT / "agents"),

@@ -480,8 +480,23 @@ AWS_ENV     ?= dev
 AWS_PROFILE ?= aws-sutanu-admin
 AWS_REGION  ?= us-east-2
 AWS_ONLY    ?=
-AWS_PY       = cd $(CURDIR) && set -a && . ../mathbank-graph/remote.env && set +a && \
+# Migration source = the restored Neon archive (make restore-archive), never a live Neon endpoint.
+ARCHIVE_DUMP   ?= /Volumes/External/Developer/neon-final-dump/neondb.dir
+ARCHIVE_DB     ?= mathbank_archive
+PG18_BIN       ?= /opt/homebrew/opt/postgresql@18/bin
+SOURCE_PG_HOST ?= localhost
+SOURCE_PG_PORT ?= 5433
+SOURCE_PG_USER ?= archive
+AWS_PY       = cd $(CURDIR) && SOURCE_PG_HOST=$(SOURCE_PG_HOST) SOURCE_PG_PORT=$(SOURCE_PG_PORT) \
+               SOURCE_PG_DATABASE=$(ARCHIVE_DB) SOURCE_PG_USER=$(SOURCE_PG_USER) \
                AWS_PROFILE=$(AWS_PROFILE) AWS_REGION=$(AWS_REGION) .venv/bin/python -m
+
+.PHONY: restore-archive
+restore-archive:                ## Restore the final Neon pg_dump into local PostgreSQL 18 ($(ARCHIVE_DB)); read-only migration source
+	@test -e "$(ARCHIVE_DUMP)" || (echo "missing $(ARCHIVE_DUMP)" && exit 2)
+	@"$(PG18_BIN)/pg_restore" -l "$(ARCHIVE_DUMP)" >/dev/null
+	@"$(PG18_BIN)/createdb" -h $(SOURCE_PG_HOST) -p $(SOURCE_PG_PORT) $(ARCHIVE_DB) 2>/dev/null || true
+	@"$(PG18_BIN)/pg_restore" -h $(SOURCE_PG_HOST) -p $(SOURCE_PG_PORT) -d $(ARCHIVE_DB) --no-owner --no-privileges -j 6 "$(ARCHIVE_DUMP)"   # only the Neon-specific pg_session_jwt extension fails, as expected
 
 .PHONY: aws-install aws-provision aws-dry-run aws-migrate aws-verify aws-vectors aws-vectors-verify aws-migrate-all
 aws-install:                    ## Install the AWS migration toolkit deps (boto3, numpy, pyarrow)
@@ -508,6 +523,10 @@ aws-vectors-verify:             ## Verify S3 Vectors: counts, bit-exact sample, 
 	@$(AWS_PY) aws.s3.vectors verify --env $(AWS_ENV)
 
 aws-migrate-all: aws-provision aws-migrate aws-vectors aws-vectors-verify ## Provision + migrate + vectors (then run aws-verify)
+
+.PHONY: aws-runtime-objects
+aws-runtime-objects:            ## One-off: copy learner media/artifact objects from the former Neon S3 bucket to AWS S3 (DRY=1 to preview)
+	@cd $(CURDIR) && AWS_PROFILE=$(AWS_PROFILE) AWS_REGION=$(AWS_REGION) .venv/bin/python -m aws.s3.copy_runtime_objects --env $(AWS_ENV) $(if $(DRY),--dry-run)
 
 .PHONY: aws-sqs
 aws-sqs:                        ## Create/update the Studio job queues + DLQs mb-<name>-<env> (idempotent; never deletes; AWS_ENV=dev)

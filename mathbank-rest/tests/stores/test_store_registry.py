@@ -14,6 +14,7 @@ from mathbank_rest.stores import errors as E
 def _clean(monkeypatch):
     stores.reset_for_tests()
     saved = {c: stores.IMPLEMENTATIONS[c].copy() for c in stores.CONTEXTS}
+    stores.IMPLEMENTATIONS["live"] = {}  # these tests use `live` as their "no implementation registered" context
     monkeypatch.setattr(settings, "store_flags_ssm_prefix", "")
     yield
     stores.reset_for_tests()

@@ -18,7 +18,9 @@ from mathbank_rest.config import settings
 from mathbank_rest.db import pedagogy_admin as pdb
 from mathbank_rest.main import app
 from mathbank_rest.routers import artifacts as artifacts_router
+from mathbank_rest.stores.artifacts import postgres as artifacts_postgres
 from mathbank_rest.routers import fluid
+from mathbank_rest.stores.live import postgres as live_postgres
 from mathbank_rest.routers import interaction_templates as templates
 from mathbank_rest.security import Actor
 
@@ -321,8 +323,8 @@ def review_conn(lifecycle="VALIDATED", updated=1):
 def test_widget_review_uses_actor_not_client_reviewer_and_audits(monkeypatch):
     as_staff()
     conn = review_conn()
-    use_engine(monkeypatch, fluid, conn)
-    audits = audit_recorder(monkeypatch, fluid)
+    use_engine(monkeypatch, live_postgres, conn)
+    audits = audit_recorder(monkeypatch, live_postgres)
     response = client.post(f"/v1/widgets/specs/{SPEC_ID}/review",
                            json={"decision": "NOMINATE", "reviewer": "mallory"})
     assert response.status_code == 200 and response.json()["lifecycle"] == "PROMOTION_CANDIDATE"
@@ -338,8 +340,8 @@ def test_widget_review_uses_actor_not_client_reviewer_and_audits(monkeypatch):
 
 def test_widget_review_service_key_is_recorded_not_admin(monkeypatch):
     conn = review_conn("PROMOTION_CANDIDATE")
-    use_engine(monkeypatch, fluid, conn)
-    audits = audit_recorder(monkeypatch, fluid)
+    use_engine(monkeypatch, live_postgres, conn)
+    audits = audit_recorder(monkeypatch, live_postgres)
     response = client.post(f"/v1/widgets/specs/{SPEC_ID}/review", json={"decision": "PROMOTE"}, headers=KEY)
     assert response.status_code == 200 and response.json()["persistence"] == "STATIC"
     assert conn.sql("UPDATE visual.widget_spec")[0][1]["r"] == SERVICE
@@ -350,22 +352,22 @@ def test_widget_review_service_key_is_recorded_not_admin(monkeypatch):
     ("VALIDATED", "PROMOTE", 409), ("REJECTED", "REJECT", 409), (None, "REJECT", 404)])
 def test_widget_review_conflicts_do_not_report_success(monkeypatch, lifecycle, decision, status):
     conn = Conn([("FOR UPDATE", Res((lifecycle,) if lifecycle else None))])
-    use_engine(monkeypatch, fluid, conn)
-    audits = audit_recorder(monkeypatch, fluid)
+    use_engine(monkeypatch, live_postgres, conn)
+    audits = audit_recorder(monkeypatch, live_postgres)
     response = client.post(f"/v1/widgets/specs/{SPEC_ID}/review", json={"decision": decision}, headers=KEY)
     assert response.status_code == status and audits == [] and not conn.sql("UPDATE visual.widget_spec")
 
 
 def test_widget_review_update_matching_no_row_is_409(monkeypatch):
-    use_engine(monkeypatch, fluid, review_conn(updated=0))
-    audits = audit_recorder(monkeypatch, fluid)
+    use_engine(monkeypatch, live_postgres, review_conn(updated=0))
+    audits = audit_recorder(monkeypatch, live_postgres)
     response = client.post(f"/v1/widgets/specs/{SPEC_ID}/review", json={"decision": "NOMINATE"}, headers=KEY)
     assert response.status_code == 409 and audits == []
 
 
 def test_widget_store_ignores_x_actor_id_header(monkeypatch):
     as_staff()
-    use_engine(monkeypatch, fluid, Conn())
+    use_engine(monkeypatch, live_postgres, Conn())
     store = MagicMock(return_value={"widget_spec_id": "w"})
     monkeypatch.setattr(fluid.live_runtime, "store_widget_spec", store)
     response = client.post("/v1/widgets/specs", json={"spec": {}, "source_type": "INSTRUCTOR_CREATED"},
@@ -397,7 +399,7 @@ def spec_conn(row, member):
 
 def test_learner_cannot_read_another_sessions_widget(monkeypatch):
     conn = spec_conn(spec_row(), member=False)
-    use_engine(monkeypatch, fluid, conn)
+    use_engine(monkeypatch, live_postgres, conn)
     response = client.get(f"/v1/widgets/specs/{SPEC_ID}", headers=bearer(LEARNER))
     assert response.status_code == 403
     assert "correct_option" not in response.text
@@ -406,7 +408,7 @@ def test_learner_cannot_read_another_sessions_widget(monkeypatch):
 
 
 def test_learner_participant_reads_session_widget_without_staff_identities(monkeypatch):
-    use_engine(monkeypatch, fluid, spec_conn(spec_row(), member=True))
+    use_engine(monkeypatch, live_postgres, spec_conn(spec_row(), member=True))
     response = client.get(f"/v1/widgets/specs/{SPEC_ID}", headers=bearer(LEARNER))
     assert response.status_code == 200
     body = response.json()
@@ -416,23 +418,23 @@ def test_learner_participant_reads_session_widget_without_staff_identities(monke
 
 def test_learner_reads_static_widget_without_membership(monkeypatch):
     conn = spec_conn(spec_row(persistence="STATIC"), member=False)
-    use_engine(monkeypatch, fluid, conn)
+    use_engine(monkeypatch, live_postgres, conn)
     assert client.get(f"/v1/widgets/specs/{SPEC_ID}", headers=bearer(LEARNER)).status_code == 200
     assert not conn.sql("FROM live.participant")
 
 
 def test_learner_cannot_read_widget_without_a_session(monkeypatch):
-    use_engine(monkeypatch, fluid, spec_conn(spec_row(session=None), member=True))
+    use_engine(monkeypatch, live_postgres, spec_conn(spec_row(session=None), member=True))
     assert client.get(f"/v1/widgets/specs/{SPEC_ID}", headers=bearer(LEARNER)).status_code == 403
 
 
 def test_learner_gets_404_for_rejected_widget(monkeypatch):
-    use_engine(monkeypatch, fluid, spec_conn(spec_row(persistence="STATIC", lifecycle="REJECTED"), member=True))
+    use_engine(monkeypatch, live_postgres, spec_conn(spec_row(persistence="STATIC", lifecycle="REJECTED"), member=True))
     assert client.get(f"/v1/widgets/specs/{SPEC_ID}", headers=bearer(LEARNER)).status_code == 404
 
 
 def test_staff_reads_any_widget_with_full_row(monkeypatch):
-    use_engine(monkeypatch, fluid, spec_conn(spec_row(), member=False))
+    use_engine(monkeypatch, live_postgres, spec_conn(spec_row(), member=False))
     response = client.get(f"/v1/widgets/specs/{SPEC_ID}", headers=KEY)
     assert response.status_code == 200 and response.json()["created_by"] == "instructor-1"
 
@@ -486,7 +488,7 @@ def test_artifact_routes_pass_the_real_actor(monkeypatch, path, body):
 
     for name in ("generate_request", "publish_bundle", "index_bundle"):
         monkeypatch.setattr(artifacts_router.runtime, name, capture)
-    monkeypatch.setattr(artifacts_router, "engine", FakeEngine(Conn()))
+    monkeypatch.setattr(artifacts_postgres, "engine", FakeEngine(Conn()))
     target = f"/v1/artifacts/{path.format(id=uuid4())}"
     assert client.post(target, json=body, headers=KEY).status_code == 200
     assert seen["actor"] == {"role": "ADMIN", "student_id": None, "actor_id": SERVICE}
@@ -499,7 +501,7 @@ def test_artifact_routes_pass_the_real_actor(monkeypatch, path, body):
 def test_staff_or_student_exposes_service_actor_id_and_learner_still_cannot_publish(monkeypatch):
     assert fluid.staff_or_student(None, settings.admin_api_key) == {
         "role": "ADMIN", "student_id": None, "actor_id": SERVICE}
-    monkeypatch.setattr(artifacts_router, "engine", FakeEngine(Conn()))
+    monkeypatch.setattr(artifacts_postgres, "engine", FakeEngine(Conn()))
     assert client.post(f"/v1/artifacts/bundles/{uuid4()}/publish", headers=bearer(LEARNER)).status_code in (401, 403)
 
 

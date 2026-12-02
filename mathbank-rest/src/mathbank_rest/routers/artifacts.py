@@ -20,8 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 from pydantic import Field
 
 from mathbank_rest import artifact_runtime as runtime
-from mathbank_rest import object_store, security
-from mathbank_rest.db.postgres import engine
+from mathbank_rest import object_store, security, stores
 from mathbank_rest.routers.fluid import staff_or_student
 
 router = APIRouter(prefix="/v1/artifacts", tags=["artifacts"])
@@ -151,36 +150,39 @@ def embedding_profile(actor: Actor) -> dict:
         return {"status": "UNAVAILABLE", "reason": exc.code}
 
 
-def _run(fn, *args, object_keys: list[str] | None = None, **kwargs):
+def store():
+    return stores.get_store("artifacts")
+
+
+def _run(fn, *args, **kwargs):
     try:
-        with engine.begin() as conn:
-            return fn(conn, *args, **kwargs)
-    except Exception as exc:
-        # SQL rollback cannot roll back a filesystem write. Remove only this command's objects.
-        for key in object_keys or []:
-            try:
-                object_store.delete_object(key)
-            except OSError:
-                pass
-        if isinstance(exc, runtime.ArtifactError):
-            raise HTTPException(
-                status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}
-            ) from None
-        if isinstance(exc, object_store.ObjectStoreError):
-            raise HTTPException(
-                status_code=503, detail={"code": "OBJECT_STORE_UNAVAILABLE", "message": str(exc)}
-            ) from None
-        raise
+        return fn(*args, **kwargs)
+    except runtime.ArtifactError as exc:
+        raise HTTPException(
+            status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}
+        ) from None
+    except object_store.ObjectStoreError as exc:
+        raise HTTPException(
+            status_code=503, detail={"code": "OBJECT_STORE_UNAVAILABLE", "message": str(exc)}
+        ) from None
 
 
 @router.post("/requests", status_code=201)
 def request_artifact(body: runtime.ArtifactPlan, actor: Actor) -> dict:
-    return _run(runtime.create_request, body, actor)
+    return _run(store().create_request, body, actor)
+
+
+@router.get("/requests")
+def my_requests(
+    actor: Actor, limit: Annotated[int, Query(ge=1, le=100)] = 25, offset: Annotated[int, Query(ge=0)] = 0
+) -> dict:
+    """ART-E06: the caller's own requests, newest first."""
+    return _run(store().list_requests, actor, limit, offset)
 
 
 @router.get("/requests/{request_id}")
 def get_request(request_id: UUID, actor: Actor) -> dict:
-    return _run(runtime.get_request, request_id, actor)
+    return _run(store().get_request, request_id, actor)
 
 
 def _staff(staff: security.Actor) -> dict:
@@ -192,25 +194,17 @@ def generate(
     request_id: UUID, body: runtime.GenerateBody,
     staff: StaffActor,
 ) -> dict:
-    keys: list[str] = []
-    return _run(
-        runtime.generate_request,
-        request_id,
-        _staff(staff),
-        body.publish,
-        keys,
-        object_keys=keys,
-    )
+    return _run(store().generate_request, request_id, _staff(staff), body.publish)
 
 
 @router.get("/bundles/{bundle_id}")
 def get_bundle(bundle_id: UUID, actor: Actor) -> dict:
-    return _run(runtime.get_bundle, bundle_id, actor)
+    return _run(store().get_bundle, bundle_id, actor)
 
 
 @router.get("/bundles/{bundle_id}/assets")
 def assets(bundle_id: UUID, actor: Actor) -> dict:
-    rows = _run(runtime.list_assets, bundle_id, actor)
+    rows = _run(store().list_assets, bundle_id, actor)
     for row in rows:
         row["content_path"] = (
             f"/v1/artifacts/bundles/{bundle_id}/assets/{row['artifact_asset_id']}/content"
@@ -220,7 +214,7 @@ def assets(bundle_id: UUID, actor: Actor) -> dict:
 
 @router.get("/bundles/{bundle_id}/assets/{asset_id}/content")
 def asset_content(bundle_id: UUID, asset_id: UUID, actor: Actor) -> Response:
-    metadata, data = _run(runtime.asset_bytes, bundle_id, asset_id, actor)
+    metadata, data = _run(store().get_asset_bytes, bundle_id, asset_id, actor)
     return Response(
         content=data,
         media_type=metadata["mime_type"],
@@ -235,14 +229,14 @@ def asset_content(bundle_id: UUID, asset_id: UUID, actor: Actor) -> Response:
 
 @router.get("/bundles/{bundle_id}/frames")
 def frames(bundle_id: UUID, actor: Actor) -> dict:
-    return _run(runtime.get_frames, bundle_id, actor)
+    return _run(store().get_frames, bundle_id, actor)
 
 
 @router.get("/bundles/{bundle_id}/frames/{ordinal}/content")
 def frame_content(
     bundle_id: UUID, ordinal: Annotated[int, Path(ge=0, le=127)], actor: Actor
 ) -> Response:
-    data = _run(runtime.frame_svg, bundle_id, ordinal, actor)
+    data = _run(store().get_frame_svg, bundle_id, ordinal, actor)
     return Response(
         content=data,
         media_type="image/svg+xml",
@@ -261,14 +255,14 @@ def validate(body: runtime.ArtifactPlan, actor: Actor) -> dict:
 
 @router.post("/bundles/{bundle_id}/validate")
 def validate_bundle(bundle_id: UUID, actor: Actor) -> dict:
-    return _run(runtime.validate_bundle, bundle_id, actor)
+    return _run(store().validate_bundle, bundle_id, actor)
 
 
 @router.post("/bundles/{bundle_id}/publish")
 def publish(
     bundle_id: UUID, staff: StaffActor
 ) -> dict:
-    return _run(runtime.publish_bundle, bundle_id, _staff(staff))
+    return _run(store().publish_bundle, bundle_id, _staff(staff))
 
 
 @router.post("/bundles/{bundle_id}/index")
@@ -276,29 +270,85 @@ def index(
     bundle_id: UUID, body: runtime.IndexBody,
     staff: StaffActor,
 ) -> dict:
-    return _run(runtime.index_bundle, bundle_id, body, _staff(staff))
+    return _run(store().index_bundle, bundle_id, body, _staff(staff))
 
 
 @router.post("/search")
 def search(body: runtime.SearchBody, actor: Actor) -> dict:
-    return _run(runtime.search, body, actor)
+    return _run(store().search_bundles, body, actor)
 
 
 @router.post("/search/semantic")
 def semantic_search(body: runtime.SearchBody, actor: Actor) -> dict:
-    return _run(runtime.search, body, actor, semantic=True)
+    return _run(store().search_bundles, body, actor, semantic=True)
 
 
 @router.post("/bundles/{bundle_id}/similar")
 def similar(bundle_id: UUID, body: runtime.SearchBody, actor: Actor) -> dict:
-    return _run(runtime.similar, bundle_id, body, actor)
+    return _run(store().find_similar, bundle_id, body, actor)
 
 
 @admin_router.post("/bundles/reindex")
 def reindex(staff: StaffActor, body: runtime.ReindexBody | None = None) -> dict:
     """Copy stored bundle embeddings into the S3 Vectors artifact index (batched). 409 while search is on pgvector."""
-    try:
-        runtime.require_s3_vectors()
-    except runtime.ArtifactError as exc:
-        raise HTTPException(exc.status_code, detail={"code": exc.code, "message": str(exc)}) from None
-    return _run(runtime.reindex_bundles, body or runtime.ReindexBody(), _staff(staff))
+    return _run(store().reindex_bundles, body or runtime.ReindexBody(), _staff(staff))
+
+
+@admin_router.get("/requests")
+def admin_requests(
+    staff: StaffActor,
+    status: Annotated[str | None, Query(pattern="^(REQUESTED|GENERATED|REJECTED|FAILED)$")] = None,
+    subject: runtime.Subject | None = None,
+    owner_student_id: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> dict:
+    """ART-E02: the staff queue."""
+    return _run(store().list_admin_requests, _staff(staff), status=status, subject=subject,
+                owner_student_id=None if owner_student_id is None else str(owner_student_id), limit=limit, offset=offset)
+
+
+class Reason(runtime.Domain):
+    reason: Annotated[str, Field(min_length=1, max_length=2000)]
+
+
+@admin_router.post("/requests/{request_id}/reject")
+def reject_request(request_id: UUID, body: Reason, staff: StaffActor) -> dict:
+    """ART-E03."""
+    return _run(store().reject_request, request_id, body.reason, _staff(staff))
+
+
+@admin_router.get("/bundles")
+def admin_bundles(
+    staff: StaffActor,
+    status: Annotated[str | None, Query(pattern="^(DRAFT|PUBLISHED|RETIRED)$")] = None,
+    subject: runtime.Subject | None = None,
+    q: Annotated[str | None, Query(max_length=200)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> dict:
+    """ART-E04: every bundle, any status; ``q`` matches title, topic and summary."""
+    return _run(store().list_bundles, _staff(staff), status=status, subject=subject, q=q, limit=limit, offset=offset)
+
+
+@admin_router.get("/bundles/{bundle_id}")
+def admin_bundle(bundle_id: UUID, staff: StaffActor) -> dict:
+    """ART-E05: the bundle with its lineage and validation history."""
+    return _run(store().get_bundle_detail, bundle_id, _staff(staff))
+
+
+@admin_router.post("/bundles/{bundle_id}/retire")
+def retire_bundle(bundle_id: UUID, body: Reason, staff: StaffActor) -> dict:
+    """ART-E01: a published bundle leaves search and learner reads, reversibly."""
+    return _run(store().retire_bundle, bundle_id, body.reason, _staff(staff))
+
+
+@admin_router.post("/bundles/{bundle_id}/reactivate")
+def reactivate_bundle(bundle_id: UUID, staff: StaffActor) -> dict:
+    return _run(store().reactivate_bundle, bundle_id, _staff(staff))
+
+
+@admin_router.delete("/bundles/{bundle_id}")
+def delete_bundle(bundle_id: UUID, staff: StaffActor) -> dict:
+    """ART-E09: delete a draft that has no derived bundles, with its objects and vector."""
+    return _run(store().delete_bundle, bundle_id, _staff(staff))

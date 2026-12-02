@@ -6,6 +6,10 @@ change) and then reported as HTTP 409/4xx so retries with the same ``client_comm
 
 Actors: admin API key → INSTRUCTOR (``X-Actor-Id`` names the person); student JWT → STUDENT participant
 ``student:{uuid}``; ``/v1/tutor/sessions/*`` with the admin key → AI_TUTOR (the agent service).
+
+All persistence goes through ``stores.get_store("live")`` (``LIVE_STORE``): PostgreSQL today, ``mb-live`` on DynamoDB. On
+DynamoDB a named instructor (``X-Actor-Id``) only reaches the sessions they staff; the admin key without ``X-Actor-Id`` and
+the gateway's system actor are service identities that reach every session.
 """
 from __future__ import annotations
 
@@ -19,9 +23,8 @@ import jwt
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from mathbank_rest import live_runtime, security, widgets
+from mathbank_rest import live_runtime, security, stores, widgets
 from mathbank_rest.config import settings
-from mathbank_rest.db.postgres import engine
 
 router = APIRouter(prefix="/v1", tags=["live-sessions"])
 log = logging.getLogger(__name__)
@@ -49,9 +52,9 @@ RESPONDER = openai_responder  # injectable; tests replace it
 
 
 def _run(fn, *args, **kwargs):
+    """Call ``fn(live_store, *args)``; a domain rejection becomes the HTTP error with its ``{code, message, ...}`` detail."""
     try:
-        with engine.begin() as conn:
-            return fn(conn, *args, **kwargs)
+        return fn(stores.get_store("live"), *args, **kwargs)
     except live_runtime.LiveError as exc:
         raise HTTPException(status_code=exc.status_code,
                             detail={"code": exc.code, "message": str(exc), **exc.details}) from None
@@ -86,10 +89,11 @@ def staff_actor(actor: dict = Depends(live_actor)) -> dict:
     return actor
 
 
-def _participant_view(conn, sid: str, actor: dict) -> dict:
+def _participant_view(store, sid: str, actor: dict) -> dict:
     if actor["role"] == "INSTRUCTOR":
+        store.get_staff_access(sid, actor["actor_id"])
         return {"role": "INSTRUCTOR", "participant_id": None, "group_id": None}
-    p = live_runtime.participant(conn, sid, actor["actor_id"])
+    p = store.get_participant(sid, actor["actor_id"])
     if not p:
         raise live_runtime.LiveError(403, "NOT_A_PARTICIPANT", "join the session first")
     return {"role": "STUDENT", "participant_id": actor["actor_id"], "group_id": p.get("group_id")}
@@ -190,44 +194,71 @@ class TutorMessageIn(BaseModel):
 
 def _command(sid: str, actor: dict, command: str, client_command_id: str, version: int | None, payload: dict,
              correlation_id: str | None = None) -> dict:
-    return _raise_if_rejected(_run(live_runtime.execute_command, sid, command, actor["actor_type"], actor["actor_id"],
-                                   client_command_id, version, payload, correlation_id))
+    return _raise_if_rejected(_run(lambda st: st.execute_command(
+        sid, command, actor["actor_type"], actor["actor_id"], client_command_id, version, payload, correlation_id)))
 
 
 # ------------------------------------------------------------------ sessions
 
 @router.post("/live/sessions", status_code=201)
 def create_session(body: SessionIn, actor: dict = Depends(staff_actor)) -> dict:
-    return live_runtime._jsonable(_run(live_runtime.create_session, body.model_dump(), actor["actor_id"]))
+    return _run(lambda st: st.create_session(body.model_dump(), actor["actor_id"]))
 
 
 @router.get("/live/sessions")
-def list_sessions(limit: int = Query(50, le=200), _: dict = Depends(staff_actor)) -> dict:
-    return {"items": _run(live_runtime.list_sessions, limit)}
+def list_sessions(limit: int = Query(50, le=200), actor: dict = Depends(staff_actor)) -> dict:
+    return {"items": _run(lambda st: st.list_sessions(limit, actor_id=actor["actor_id"]))}
+
+
+@router.get("/admin/live/sessions")
+def admin_list_sessions(status: str | None = None, q: str | None = None, limit: int = Query(50, ge=1, le=200),
+                        _: None = Depends(security.require_admin_api_key)) -> dict:
+    return {"items": _run(lambda st: st.list_admin_sessions(status=status, q=q, limit=limit))}
+
+
+@router.get("/admin/live/sessions/{sid}/commands")
+def admin_commands(sid: str, status: Literal["ACCEPTED", "REJECTED"] | None = None, include: str | None = None,
+                   limit: int = Query(100, ge=1, le=200), _: None = Depends(security.require_admin_api_key)) -> dict:
+    """The command audit of a session; ``handoff_packet`` is omitted unless ``?include=packet``."""
+    return {"items": _run(lambda st: st.list_commands(sid, status, include == "packet", limit))}
+
+
+@router.get("/learner/live-sessions")
+def learner_live_sessions(limit: int = Query(50, ge=1, le=200), actor: dict = Depends(live_actor)) -> dict:
+    if actor["role"] != "STUDENT":
+        raise HTTPException(status_code=403, detail="students only")
+    return {"items": _run(lambda st: st.list_learner_live_sessions(actor["student_id"], limit))}
+
+
+@router.get("/learner/live-activities")
+def learner_live_activities(limit: int = Query(50, ge=1, le=200), actor: dict = Depends(live_actor)) -> dict:
+    if actor["role"] != "STUDENT":
+        raise HTTPException(status_code=403, detail="students only")
+    return {"items": _run(lambda st: st.list_learner_live_activities(actor["student_id"], limit))}
 
 
 @router.post("/live/sessions/join")
 def join(body: JoinIn, actor: dict = Depends(live_actor)) -> dict:
     if actor["role"] != "STUDENT":
         raise HTTPException(status_code=403, detail="students join with their bearer token")
-    return _run(live_runtime.join_session, body.join_code, actor["student_id"], body.display_name)
+    return _run(lambda st: st.join_session(body.join_code, actor["student_id"], body.display_name))
 
 
 @router.get("/live/sessions/{sid}/state")
 def state(sid: str, actor: dict = Depends(live_actor)) -> dict:
-    def go(conn):
-        view = _participant_view(conn, sid, actor)
-        return live_runtime.snapshot(conn, sid, view["role"], view["participant_id"])
+    def go(st):
+        view = _participant_view(st, sid, actor)
+        return st.get_snapshot(sid, view["role"], view["participant_id"])
     return _run(go)
 
 
 @router.get("/live/sessions/{sid}/events")
 def events(sid: str, after_sequence: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=1000),
            actor: dict = Depends(live_actor)) -> dict:
-    def go(conn):
-        view = _participant_view(conn, sid, actor)
-        return live_runtime.list_events(conn, sid, after_sequence, limit, view["role"], view["participant_id"],
-                                        view["group_id"])
+    """The gateway cursor: events after ``after_sequence`` the caller may see; ``next_after`` always advances."""
+    def go(st):
+        view = _participant_view(st, sid, actor)
+        return st.list_events(sid, after_sequence, limit, view["role"], view["participant_id"], view["group_id"])
     return _run(go)
 
 
@@ -253,9 +284,38 @@ def resume(sid: str, body: VersionedIn, actor: dict = Depends(staff_actor)) -> d
     return _command(sid, actor, "RESUME", body.client_command_id, body.expected_session_version, {})
 
 
+@router.post("/live/sessions/{sid}/cancel")
+def cancel(sid: str, body: VersionedIn, actor: dict = Depends(staff_actor)) -> dict:
+    return _command(sid, actor, "CANCEL", body.client_command_id, body.expected_session_version, {})
+
+
+class ParticipantIn(VersionedIn):
+    group_id: str | None = Field(default=None, max_length=40)
+    removed: bool = False
+
+
+@router.put("/live/sessions/{sid}/participants/{pid}")
+def participant(sid: str, pid: str, body: ParticipantIn, actor: dict = Depends(staff_actor)) -> dict:
+    """Assign a student to a group (``group_id``; null clears it) or remove them from the session (``removed``)."""
+    command = "REMOVE_PARTICIPANT" if body.removed else "SET_PARTICIPANT_GROUP"
+    return _command(sid, actor, command, body.client_command_id, body.expected_session_version,
+                    {"participant_id": pid, "group_id": body.group_id})
+
+
+@router.get("/live/sessions/{sid}/takeovers")
+def takeovers(sid: str, actor: dict = Depends(staff_actor)) -> dict:
+    def go(st):
+        st.get_staff_access(sid, actor["actor_id"])
+        return {"items": st.list_takeovers(sid)}
+    return _run(go)
+
+
 @router.get("/live/sessions/{sid}/time")
-def time_state(sid: str, _: dict = Depends(staff_actor)) -> dict:
-    return _run(lambda conn: live_runtime._jsonable(live_runtime.time_state(live_runtime.get_session(conn, sid))))
+def time_state(sid: str, actor: dict = Depends(staff_actor)) -> dict:
+    def go(st):
+        st.get_staff_access(sid, actor["actor_id"])
+        return st.get_time_state(sid)
+    return _run(go)
 
 
 # ------------------------------------------------------------------ activities
@@ -264,7 +324,7 @@ def time_state(sid: str, _: dict = Depends(staff_actor)) -> dict:
 def activity_definition(body: dict, actor: dict = Depends(staff_actor)) -> dict:
     if not body.get("prompt"):
         raise HTTPException(status_code=422, detail="prompt required")
-    return _run(live_runtime.create_activity_definition, body, actor["actor_id"])
+    return _run(lambda st: st.create_activity_definition(body, actor["actor_id"]))
 
 
 @router.post("/live/sessions/{sid}/activities")
@@ -279,10 +339,29 @@ def respond(sid: str, aid: str, body: ResponseIn, actor: dict = Depends(live_act
     return _command(sid, actor, "RESPONSE_SUBMIT", body.client_command_id, None, payload)
 
 
+@router.get("/live/sessions/{sid}/activities")
+def session_activities(sid: str, actor: dict = Depends(staff_actor)) -> dict:
+    def go(st):
+        st.get_staff_access(sid, actor["actor_id"])
+        return {"items": st.list_session_activities(sid)}
+    return _run(go)
+
+
+@router.get("/live/sessions/{sid}/activities/{aid}/responses")
+def activity_responses(sid: str, aid: str, actor: dict = Depends(staff_actor)) -> dict:
+    """Raw responses for the instructor (identities hidden when the run was anonymous)."""
+    def go(st):
+        st.get_staff_access(sid, actor["actor_id"])
+        return {"items": st.list_activity_responses(sid, aid)}
+    return _run(go)
+
+
 @router.get("/live/sessions/{sid}/activities/{aid}/aggregate")
 def activity_aggregate(sid: str, aid: str, actor: dict = Depends(live_actor)) -> dict:
-    def go(conn):
-        agg = live_runtime.aggregate(conn, aid)
+    """The aggregate of a run of THIS session; a student must have joined it and sees it only after the reveal."""
+    def go(st):
+        _participant_view(st, sid, actor)
+        agg = st.get_activity_aggregate(sid, aid)
         if actor["role"] != "INSTRUCTOR" and agg["status"] != "REVEALED":
             raise live_runtime.LiveError(403, "NOT_REVEALED", "results are visible after the instructor reveals them")
         return agg
@@ -341,19 +420,26 @@ def override(sid: str, body: OverrideIn, actor: dict = Depends(staff_actor)) -> 
 
 @router.post("/instructor/live/{sid}/commands")
 def instructor_nl(sid: str, body: NLIn, actor: dict = Depends(staff_actor)) -> dict:
-    return _run(live_runtime.instructor_nl, sid, body.message, actor["actor_id"], body.auto_apply,
-                body.expected_session_version)
+    def go(st):
+        st.get_staff_access(sid, actor["actor_id"])
+        return st.instructor_nl(sid, body.message, actor["actor_id"], body.auto_apply, body.expected_session_version)
+    return _run(go)
 
 
 @router.get("/instructor/live/{sid}/recommendations")
-def recommendations(sid: str, status: str | None = None, _: dict = Depends(staff_actor)) -> dict:
-    return {"items": _run(live_runtime.list_recommendations, sid, status)}
+def recommendations(sid: str, status: str | None = None, actor: dict = Depends(staff_actor)) -> dict:
+    def go(st):
+        st.get_staff_access(sid, actor["actor_id"])
+        return {"items": st.list_recommendations(sid, status)}
+    return _run(go)
 
 
 @router.post("/instructor/live/{sid}/recommendations/{rid}")
 def decide(sid: str, rid: str, body: DecisionIn, actor: dict = Depends(staff_actor)) -> dict:
-    out = _run(live_runtime.decide_recommendation, sid, rid, body.decision, actor["actor_id"],
-               body.expected_session_version)
+    def go(st):
+        st.get_staff_access(sid, actor["actor_id"])
+        return st.decide_recommendation(sid, rid, body.decision, actor["actor_id"], body.expected_session_version)
+    out = _run(go)
     if out.get("result"):
         _raise_if_rejected(out["result"])
     return out
@@ -361,27 +447,30 @@ def decide(sid: str, rid: str, body: DecisionIn, actor: dict = Depends(staff_act
 
 @router.get("/instructor/live/{sid}/handoff")
 def handoff(sid: str, scope: Literal["SESSION", "STUDENT", "GROUP"] = "SESSION", scope_id: str = "*",
-            _: dict = Depends(staff_actor)) -> dict:
-    return _run(lambda conn: live_runtime.handoff_packet(conn, live_runtime.get_session(conn, sid), scope, scope_id))
+            actor: dict = Depends(staff_actor)) -> dict:
+    def go(st):
+        st.get_staff_access(sid, actor["actor_id"])
+        return st.get_handoff_packet(sid, scope, scope_id)
+    return _run(go)
 
 
 # ------------------------------------------------------------------ tutor agent (AI_TUTOR)
 
 @router.get("/tutor/sessions/{sid}/context", dependencies=[Depends(security.require_admin_api_key)])
 def tutor_context(sid: str, participant_id: str | None = None) -> dict:
-    return _run(live_runtime.tutor_context, sid, participant_id)
+    return _run(lambda st: st.get_tutor_context(sid, participant_id))
 
 
 @router.post("/tutor/sessions/{sid}/actions", dependencies=[Depends(security.require_admin_api_key)])
 def tutor_action(sid: str, body: TutorActionIn) -> dict:
-    return _run(live_runtime.propose_ai_action, sid, body.action, body.rationale, body.based_on_version,
-                "AI_TUTOR", body.participant_id)
+    return _run(lambda st: st.propose_ai_action(sid, body.action, body.rationale, body.based_on_version, "AI_TUTOR",
+                                                 body.participant_id))
 
 
 @router.post("/tutor/sessions/{sid}/messages", dependencies=[Depends(security.require_admin_api_key)])
 def tutor_message(sid: str, body: TutorMessageIn) -> dict:
     """Generate a live reply outside the transaction, then commit it only if the version is still current."""
-    context = _run(live_runtime.tutor_context, sid, body.participant_id)
+    context = _run(lambda st: st.get_tutor_context(sid, body.participant_id))
     if not context["ai_in_control"]:
         raise HTTPException(status_code=409, detail={"code": "AI_NOT_IN_CONTROL",
                                                      "message": "an instructor is in control or the agent is locked"})
@@ -390,8 +479,8 @@ def tutor_message(sid: str, body: TutorMessageIn) -> dict:
     payload = {"text": reply.get("text", ""), "participant_id": body.participant_id}
     if reply.get("widget_intent"):
         payload["widget_suggestion"] = widgets.compose(reply["widget_intent"])["spec"]
-    result = _run(live_runtime.execute_command, sid, "TUTOR_MESSAGE", "AI_TUTOR", "agent:mathbank_tutor",
-                  body.client_command_id, version, payload)
+    result = _run(lambda st: st.execute_command(sid, "TUTOR_MESSAGE", "AI_TUTOR", "agent:mathbank_tutor",
+                                                body.client_command_id, version, payload))
     if result.get("status") == "REJECTED":
         return {"delivered": False, "reason": result["error"]["code"], "result": result}
     return {"delivered": True, "reply": payload, "result": result}
@@ -400,9 +489,9 @@ def tutor_message(sid: str, body: TutorMessageIn) -> dict:
 @router.get("/realtime/sessions/{sid}")
 def realtime_info(sid: str, actor: dict = Depends(live_actor)) -> dict:
     """Connection hints for the Socket.IO gateway (``mathbank-live``)."""
-    def go(conn):
-        view = _participant_view(conn, sid, actor)
-        s = live_runtime.get_session(conn, sid)
+    def go(st):
+        view = _participant_view(st, sid, actor)
+        head = st.get_realtime_head(sid)
         rooms = [f"session:{sid}"]
         if view["role"] == "INSTRUCTOR":
             rooms.append(f"instructor:{sid}")
@@ -410,7 +499,7 @@ def realtime_info(sid: str, actor: dict = Depends(live_actor)) -> dict:
             rooms.append(f"student:{view['participant_id']}")
             if view["group_id"]:
                 rooms.append(f"group:{view['group_id']}")
-        return {"session_id": sid, "rooms": rooms, "state_version": int(s["state_version"]),
-                "last_sequence": int(s["last_sequence"]), "replay": f"/v1/live/sessions/{sid}/events?after_sequence=",
+        return {"session_id": sid, "rooms": rooms, "state_version": int(head["state_version"]),
+                "last_sequence": int(head["last_sequence"]), "replay": f"/v1/live/sessions/{sid}/events?after_sequence=",
                 "transport": "socket.io", "gateway_default_url": "http://127.0.0.1:5174"}
     return _run(go)

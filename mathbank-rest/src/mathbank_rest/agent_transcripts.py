@@ -56,9 +56,9 @@ def _agent_schema_present(conn) -> bool:
     return conn.execute(text("SELECT to_regclass(:t) IS NOT NULL"), {"t": f"{AGENT_SCHEMA}.events"}).scalar()
 
 
-class AdkSessionSource:
-    """Reads of the framework-owned ADK session store (``agent_sessions`` schema) for the link store, a documented exception to
-    "the runtime never queries PostgreSQL" until WP9 moves the sessions to ``mb-agent-sessions`` (requirement 70 C1 R2)."""
+class PostgresAdkSessions:
+    """Reads of the framework-owned ADK session store (``agent_sessions`` schema): the PostgreSQL implementation behind
+    ``PostgresAgentSessionsStore`` (``AGENT_SESSIONS_STORE=postgres``, the default)."""
 
     @staticmethod
     def _engine():
@@ -115,6 +115,37 @@ class AdkSessionSource:
                 f"SELECT create_time, update_time FROM {AGENT_SCHEMA}.sessions WHERE app_name = :a AND user_id = :u AND id = :s"),
                 {"a": app_name, "u": user_id, "s": session_id}).mappings().first()
             return (dict(session) if session else None), _events(conn, app_name, user_id, session_id)
+
+
+class AdkSessionSource:
+    """The one seam through which mathbank-rest reads ADK sessions: the store chosen by ``AGENT_SESSIONS_STORE``
+    (``agent_sessions`` schema on PostgreSQL, ``mb-agent-sessions`` on DynamoDB). Tests replace ``adk_sessions`` wholesale."""
+
+    @staticmethod
+    def _store():
+        from mathbank_rest import stores
+
+        return stores.get_store("agent_sessions")
+
+    def available(self) -> bool:
+        return self._store().get_availability()
+
+    def session_exists(self, app_name: str, user_id: str, session_id: str) -> bool:
+        return self._store().exists_session(app_name, user_id, session_id)
+
+    def facts(self, keys: list[tuple[str, str, str]]) -> dict[tuple[str, str, str], dict]:
+        """``(app, user, session) -> {session_updated_at, event_count, first_message}`` for the sessions that exist."""
+        return self._store().get_session_facts(keys)
+
+    def unlinked_count(self, linked: set[tuple[str, str, str]]) -> int:
+        return self._store().count_unlinked(linked)
+
+    def owners(self, app_name: str, session_id: str) -> list[str]:
+        return self._store().list_session_owners(app_name, session_id)
+
+    def body(self, app_name: str, user_id: str, session_id: str) -> tuple[dict | None, list[dict]]:
+        """``(session row with create_time/update_time or None, events ordered)`` of one conversation."""
+        return self._store().read_session_body(app_name, user_id, session_id)
 
 
 adk_sessions = AdkSessionSource()

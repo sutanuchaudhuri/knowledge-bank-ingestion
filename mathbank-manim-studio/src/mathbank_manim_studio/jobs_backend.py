@@ -2,7 +2,7 @@
 
 ``postgres`` (default) is today's behaviour: rows in ``studio.*``, claimed by ``FOR UPDATE SKIP LOCKED`` polling (``jobs.py``).
 ``dynamodb`` keeps the jobs in ``mb-jobs`` and wakes workers through SQS, using ``mathbank_rest.stores.jobs`` (conditional
-claims with a lease, heartbeats, retries, DLQ); nothing then touches Postgres, so Neon can suspend while the Studio is idle
+claims with a lease, heartbeats, retries, DLQ); nothing then touches Postgres, so the Studio needs no database while idle
 and the EventBridge ``rate(1 minute)`` poll is not needed (an SQS trigger invokes ``lambda_handler.worker_handler``).
 
 Both backends return job dicts in the column shape of the ``studio.*`` tables, so ``main.py`` renders them identically.

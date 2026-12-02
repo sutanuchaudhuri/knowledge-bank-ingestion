@@ -70,7 +70,7 @@ class MemoryRepository:
             raise SceneNotFound("run not found")
         return self.runs[owner, run_id]
 
-    def review_run(self, owner, run_id, review):
+    def review_run(self, owner, run_id, review, reviewed_by=None):
         self.read_run(owner, run_id)
         return {"review": review}
 

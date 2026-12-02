@@ -64,6 +64,8 @@ class Settings(BaseSettings):
     # Best-effort Studio access audit into audit.action_log (sign-ins, role switches, admin user
     # actions). Off by default so offline tests never write; the hosted stack and DRAFTS=1 enable it.
     socratic_access_audit: bool = False
+    # DynamoDB Socratic store: preview items (private answer-key snapshots) expire by TTL after this many days.
+    socratic_preview_retention_days: int = Field(default=30, ge=1)
 
     # requirements/60 §7 — the Manim Video Studio is a peer service, not a sibling
     # Python package; promotion calls its REST API (list candidates, fetch the

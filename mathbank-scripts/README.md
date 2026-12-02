@@ -13,7 +13,7 @@ this repo.)
 | File | Purpose |
 |---|---|
 | `setup.sh` | One-shot environment bootstrap — installs/configures every service's venv/node_modules |
-| `sync-openai-key.mjs`, `sync-eleven-key.mjs`, `sync-live-env.mjs`, `sync-neon-env.mjs` | Push root `.env` credentials out to each service's own `.env`, never the reverse |
+| `sync-openai-key.mjs`, `sync-eleven-key.mjs`, `sync-live-env.mjs` | Push root `.env` credentials out to each service's own `.env`, never the reverse |
 | `check-openai.py`, `check-eleven.mjs` | Read-only connectivity/credential-sync verification |
 | `start-service.sh` | Generic background-process launcher (PID file + log file + HTTP readiness probe) used by every `make start` target across the repo |
 | `project_env.py` | File-only OpenAI credential loader — deliberately ignores shell-exported `OPENAI_API_KEY` (see `documentation/GOTCHAS.md` GOT-ENV-1) |
@@ -44,7 +44,7 @@ filesystem dependency every Python service has on this folder.
 
 ```bash
 cd mathbank-scripts
-node --test *.test.mjs   # 15 tests: sync-openai-key, sync-live-env, sync-neon-env, start-service
+node --test *.test.mjs   # 15 tests: sync-openai-key, sync-live-env, start-service
 ```
 
 No Python tests are wired into a single command yet; `test_project_env.py` exists and can be run

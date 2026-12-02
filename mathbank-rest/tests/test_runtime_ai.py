@@ -42,13 +42,17 @@ def test_runtime_reuses_agent_model_configuration(monkeypatch, configured, expec
     assert runtime_ai.model_name() == expected
 
 
-def test_runtime_openai_never_falls_back_to_gateway(monkeypatch):
+def test_non_openai_provider_is_rejected(monkeypatch):
+    monkeypatch.setattr(runtime_ai, "dotenv_values",
+                        lambda path, **kwargs: {"MATHBANK_RUNTIME_AI_PROVIDER": "neon"})
+    with pytest.raises(RuntimeError, match="must be openai"):
+        runtime_ai.client()
+
+
+def test_runtime_client_surfaces_openai_failures(monkeypatch):
     monkeypatch.setattr(runtime_ai, "provider_name", lambda: "openai")
     monkeypatch.setattr(
         runtime_ai, "speech_client", lambda: (_ for _ in ()).throw(RuntimeError("quota"))
     )
-    gateway = MagicMock()
-    monkeypatch.setattr(runtime_ai, "gateway_client", gateway)
     with pytest.raises(RuntimeError, match="quota"):
         runtime_ai.client()
-    gateway.assert_not_called()

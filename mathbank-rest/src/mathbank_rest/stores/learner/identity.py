@@ -17,7 +17,7 @@ Differences from PostgreSQL that callers can observe (all listed in the WP5 repo
 * ``token_version`` exists only in DynamoDB: a password change or a disable bumps it and every token minted earlier stops working. The
   PostgreSQL table has no such column, so there a password change cannot revoke older tokens;
 * ``touch_last_login`` does not bump the profile ``version`` (a login must not fail a concurrent profile edit);
-* the ``mb-audit`` row of T4 is added through ``IdentityDynamoDB._audit_ops`` (empty until the audit store of WP9 lands).
+* the ``mb-audit`` row of T4 is added through ``IdentityDynamoDB._audit_ops`` (``stores.audit.audit_op``, same transaction).
 """
 from __future__ import annotations
 
@@ -40,6 +40,7 @@ from mathbank_rest.models.manual.learner_identity import (
     LearnerRatePw,
 )
 from mathbank_rest.stores import ddb, typed
+from mathbank_rest.stores.audit import AuditEntry, audit_op
 from mathbank_rest.stores.errors import (
     ConditionFailed,
     NotFound,
@@ -337,9 +338,12 @@ class IdentityDynamoDB:
     # -- T4 ----------------------------------------------------------------------------------------------------------
 
     def _audit_ops(self, actor_id: str, action: str, student_id: UUID, before: dict, after: dict) -> list[ddb.TxOp]:
-        """Extra ops for the same transaction (the ``mb-audit`` row of requirement 70 T4). Empty until the audit store lands (WP9)."""
+        """Extra ops for the same transaction: the ``mb-audit`` row of requirement 70 T4 (the account change and its audit commit together)."""
         LOG.info("audit %s by %s on student %s: %s -> %s", action, actor_id, student_id, before, after)
-        return []
+        actor = actor_id or "system"
+        return [audit_op(AuditEntry("SYSTEM" if actor.startswith("system") else "ADMIN", actor, action, "STUDENT", str(student_id),
+                                    before_state=before, after_state=after,
+                                    actor_auth="admin_key" if actor.startswith("service:") else "cognito"))]
 
     def set_student_status(self, student_id: UUID, new_status: str, actor_id: str) -> dict | None:
         """Disable or re-enable an account (None = no such student; ``ValueError`` for a deleted or erasing one). Disabling bumps

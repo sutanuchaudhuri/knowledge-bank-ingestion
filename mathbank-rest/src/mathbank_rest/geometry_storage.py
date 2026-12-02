@@ -20,11 +20,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from mathbank_rest import object_store
 from mathbank_rest.db.postgres import engine
-
-
-class GeometryStorageError(GeometryError):
-    code = "GEOMETRY_STORAGE_UNAVAILABLE"
-    status_code = 503
+from mathbank_rest.stores.geometry.errors import GeometryStorageError
 
 
 def _storage_boundary(fn):
@@ -314,7 +310,18 @@ class PostgresGeometryRepository:
             return [dict(row) for row in rows]
 
     @_storage_boundary
-    def review_run(self, owner, run_id, review):
+    def list_scenes(self, owner, limit=50):
+        if not 1 <= limit <= 100:
+            raise GeometryError("scene list limit must be between 1 and 100")
+        with self.engine.connect() as conn:
+            rows = conn.execute(text(
+                "SELECT scene_id,current_version,created_at FROM geometry_scene.scenes "
+                "WHERE owner=:owner ORDER BY created_at DESC,scene_id LIMIT :limit"
+            ), {"owner": owner, "limit": limit}).mappings()
+            return [dict(row) for row in rows]
+
+    @_storage_boundary
+    def review_run(self, owner, run_id, review, reviewed_by=None):
         with self.engine.begin() as conn:
             result = conn.execute(text(
                 "UPDATE geometry_scene.runs SET review=CAST(:review AS jsonb) "
@@ -326,5 +333,7 @@ class PostgresGeometryRepository:
 
 
 def get_geometry_repository():
-    """Shared-engine production dependency; constructor never connects or migrates."""
-    return PostgresGeometryRepository()
+    """The geometry store of the ``GEOMETRY_STORE`` flag (PostgresGeometryRepository by default); constructors never connect or migrate."""
+    from mathbank_rest import stores
+
+    return stores.get_store("geometry")
